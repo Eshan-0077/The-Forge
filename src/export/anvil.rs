@@ -159,40 +159,50 @@ pub fn export_anvil_world(
 ) -> Result<ExportReport, String> {
     let start = std::time::Instant::now();
 
-    // 1. Pre-index placed 3D voxel objects per chunk `(cx, cz)` -> Vec<(lx, wy, lz, block_id)>
+    // 1. Pre-index 3D voxel edits (paths, bridges), scattered objects, and Blender SceneObjects per chunk
     let mut chunk_voxels: HashMap<(i32, i32), Vec<(usize, i32, usize, String)>> = HashMap::new();
     let mut placed_voxel_count = 0usize;
+
+    let mut push_voxel = |wx: i32, wy: i32, wz: i32, bid: String| {
+        if wx < 0
+            || wx >= world.width as i32
+            || wz < 0
+            || wz >= world.depth as i32
+            || wy < world.min_y
+            || wy >= world.max_y
+        {
+            return;
+        }
+        let cx = wx.div_euclid(16);
+        let cz = wz.div_euclid(16);
+        let lx = wx.rem_euclid(16) as usize;
+        let lz = wz.rem_euclid(16) as usize;
+        chunk_voxels.entry((cx, cz)).or_default().push((lx, wy, lz, bid));
+        placed_voxel_count += 1;
+    };
+
+    for (&(wx, wy, wz), bid) in &world.voxel_edits {
+        push_voxel(wx, wy, wz, bid.clone());
+    }
 
     for inst in &world.placed_objects {
         if let Some(obj) = world.objects.get(&inst.object_id) {
             let base_x = inst.x.round() as i32;
             let base_z = inst.z.round() as i32;
-            let base_y = world.sample_height_bilinear(inst.x, inst.z).round() as i32 + inst.y_offset;
-
+            let base_y = world.sample_height_bilinear(inst.x, inst.z).round() as i32 + inst.y_offset + 1;
             for cell in &obj.voxels {
                 let (rx, rz) = inst.rotate_xz(cell.x, cell.z);
-                let wx = base_x + rx;
-                let wy = base_y + cell.y;
-                let wz = base_z + rz;
-                if wx < 0
-                    || wx >= world.width as i32
-                    || wz < 0
-                    || wz >= world.depth as i32
-                    || wy < world.min_y
-                    || wy >= world.max_y
-                {
-                    continue;
-                }
-                let cx = wx.div_euclid(16);
-                let cz = wz.div_euclid(16);
-                let lx = wx.rem_euclid(16) as usize;
-                let lz = wz.rem_euclid(16) as usize;
-                chunk_voxels
-                    .entry((cx, cz))
-                    .or_default()
-                    .push((lx, wy, lz, cell.block_id.clone()));
-                placed_voxel_count += 1;
+                push_voxel(base_x + rx, base_y + cell.y, base_z + rz, cell.block_id.clone());
             }
+        }
+    }
+
+    for sobj in &world.scene_objects {
+        if !sobj.visible {
+            continue;
+        }
+        for (wx, wy, wz, bid) in sobj.resolve_world_voxels(&world.objects) {
+            push_voxel(wx, wy, wz, bid);
         }
     }
 
@@ -348,9 +358,7 @@ fn build_chunk_nbt(
             let cidx = lz * 16 + lx;
             let resolved = world.resolve_column(wx, wz);
             let h = world.height_at(wx, wz).round() as i32;
-            let w_lvl = world.water_levels[wz * world.width + wx]
-                .max(world.sea_level)
-                .round() as i32;
+            let w_lvl = world.effective_water_level(wx, wz).round() as i32;
 
             col_surface_y[cidx] = h.clamp(min_y + 1, max_y - 2);
             col_water_y[cidx] = w_lvl.clamp(min_y, max_y - 2);

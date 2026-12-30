@@ -80,7 +80,7 @@ fn main() -> eframe::Result<()> {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("The Forge — 3D Minecraft Terrain & 1-Click Asset Studio")
+            .with_title("The Forge — 3D Minecraft World & Voxel Model Studio")
             .with_inner_size([1520.0, 920.0])
             .with_min_inner_size([1024.0, 680.0]),
         depth_buffer: 24,

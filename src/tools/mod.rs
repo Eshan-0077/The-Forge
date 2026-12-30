@@ -4,6 +4,53 @@ use crate::world::objects::PlacedObject;
 use crate::world::terrain::TerrainWorld;
 use rand::Rng;
 
+/// Blender-style top-level editor mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorMode {
+    /// World sculpting, painting, path/bridge building, and 3D object placement/transforming
+    ObjectMode,
+    /// Direct per-voxel block editing on the currently selected 3D model/schematic (press Tab!)
+    EditMode,
+}
+
+impl EditorMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ObjectMode => "Object & World Mode",
+            Self::EditMode => "Edit Mode (Voxel Model)",
+        }
+    }
+}
+
+/// Tools available inside Blender-style Edit Mode when editing a placed 3D model/schematic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditVoxelTool {
+    PlaceBlock,
+    RemoveBlock,
+    PaintBlock,
+    BucketFill,
+}
+
+impl EditVoxelTool {
+    pub fn all() -> &'static [Self] {
+        &[
+            Self::PlaceBlock,
+            Self::RemoveBlock,
+            Self::PaintBlock,
+            Self::BucketFill,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PlaceBlock => "Add Block (Face)",
+            Self::RemoveBlock => "Carve / Delete Block",
+            Self::PaintBlock => "Repaint Single Block",
+            Self::BucketFill => "Flood Replace Material",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolKind {
     RaiseLower,
@@ -13,8 +60,10 @@ pub enum ToolKind {
     StampBrush,
     HydraulicErode,
     RiverWater,
+    PathBridge,
     BlockPaint,
     BiomePaint,
+    ModelPlace,
     ObjectScatter,
 }
 
@@ -28,39 +77,45 @@ impl ToolKind {
             Self::StampBrush,
             Self::HydraulicErode,
             Self::RiverWater,
+            Self::PathBridge,
             Self::BlockPaint,
             Self::BiomePaint,
+            Self::ModelPlace,
             Self::ObjectScatter,
         ]
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::RaiseLower => "Raise / Lower",
+            Self::RaiseLower => "Sculpt (Raise / Lower)",
             Self::Smooth => "Smooth",
             Self::Flatten => "Flatten",
             Self::Terrace => "Terrace / Strata",
             Self::StampBrush => "Alpha Stamp",
             Self::HydraulicErode => "Erosion Brush",
-            Self::RiverWater => "River / Lake",
+            Self::RiverWater => "Ocean / River Carve",
+            Self::PathBridge => "Path & Bridge Maker",
             Self::BlockPaint => "Paint Block",
-            Self::BiomePaint => "Paint Biome",
-            Self::ObjectScatter => "Scatter 3D Objects",
+            Self::BiomePaint => "Biome Brush",
+            Self::ModelPlace => "3D Model / Select",
+            Self::ObjectScatter => "Forest / Prop Scatter",
         }
     }
 
     pub fn hint(self) -> &'static str {
         match self {
-            Self::RaiseLower => "LMB: Raise  |  Shift+LMB: Lower",
-            Self::Smooth => "LMB: Smooth terrain height",
-            Self::Flatten => "LMB: Level toward sampled height",
-            Self::Terrace => "LMB: Step terrain into geological terraces",
+            Self::RaiseLower => "LMB: Raise  |  Shift+LMB: Lower (auto-fills Ocean below sea level)",
+            Self::Smooth => "LMB: Smooth blocky terrain elevation",
+            Self::Flatten => "LMB: Level terrain to sampled Y height",
+            Self::Terrace => "LMB: Step terrain into crisp Minecraft cliff terraces",
             Self::StampBrush => "LMB: Stamp active alpha brush  |  Shift+LMB: Carve",
-            Self::HydraulicErode => "LMB: Carve realistic rain gullies under brush",
-            Self::RiverWater => "LMB: Carve riverbed & fill water  |  Shift+LMB: Dry",
-            Self::BlockPaint => "LMB: Paint selected block  |  Shift+LMB: Restore Auto-Texture",
-            Self::BiomePaint => "LMB: Paint selected Minecraft biome",
-            Self::ObjectScatter => "LMB: Place/scatter 3D objects  |  Shift+LMB: Erase objects",
+            Self::HydraulicErode => "LMB: Carve natural rain gullies under brush",
+            Self::RiverWater => "LMB: Carve water channel  |  Shift+LMB: Raise above water",
+            Self::PathBridge => "LMB: Add path waypoint  |  Click 'Build Path' to generate winding trail & bridges",
+            Self::BlockPaint => "LMB: Paint Minecraft block  |  Shift+LMB: Restore Auto-Texture",
+            Self::BiomePaint => "LMB: Paint Minecraft biome (updates grass, water, fog & weather live)",
+            Self::ModelPlace => "Click a 3D model to select, or click terrain to place active model  |  Tab: Edit Mode",
+            Self::ObjectScatter => "LMB: Brush trees & boulders  |  Shift+LMB: Erase scattered props",
         }
     }
 }
@@ -98,6 +153,10 @@ impl BrushFalloff {
 
 #[derive(Debug, Clone)]
 pub struct BrushSettings {
+    pub mode: EditorMode,
+    pub edit_tool: EditVoxelTool,
+    pub edit_block: String,
+    pub edit_symmetry_x: bool,
     pub tool: ToolKind,
     pub radius: f32,
     pub strength: f32,
@@ -118,16 +177,20 @@ pub struct BrushSettings {
 impl Default for BrushSettings {
     fn default() -> Self {
         Self {
+            mode: EditorMode::ObjectMode,
+            edit_tool: EditVoxelTool::PlaceBlock,
+            edit_block: "minecraft:stone_bricks".to_string(),
+            edit_symmetry_x: false,
             tool: ToolKind::RaiseLower,
-            radius: 28.0,
+            radius: 18.0,
             strength: 0.65,
             falloff: BrushFalloff::Smooth,
             rotation_deg: 0.0,
-            terrace_step: 8.0,
-            flatten_height: 75.0,
-            selected_block: "minecraft:snow_block".to_string(),
+            terrace_step: 6.0,
+            flatten_height: 64.0,
+            selected_block: "minecraft:cobblestone".to_string(),
             selected_biome: 7, // Cherry Grove
-            selected_object_id: "alpine_spruce".to_string(),
+            selected_object_id: "stone_watchtower".to_string(),
             scatter_spacing: 9.0,
             scatter_max_slope: 34.0,
             scatter_sink: -1,
@@ -137,7 +200,7 @@ impl Default for BrushSettings {
     }
 }
 
-/// Apply a single sculpting/painting/scattering dab at `(cx, cz)`.
+/// Apply a single sculpting/painting/biome/scattering dab at `(cx, cz)` with incremental chunk remeshing!
 pub fn apply_brush_dab(
     world: &mut TerrainWorld,
     settings: &mut BrushSettings,
@@ -188,12 +251,11 @@ pub fn apply_brush_dab(
         }
     };
 
-    let mut height_modified = false;
-    let mut color_only_modified = false;
+    let mut region_modified = false;
 
     match settings.tool {
         ToolKind::RaiseLower => {
-            let amp = settings.strength * 2.2 * dt_scale * sign;
+            let amp = settings.strength * 1.9 * dt_scale * sign;
             for z in min_z..=max_z {
                 for x in min_x..=max_x {
                     let w = eval_weight(x, z, false);
@@ -203,10 +265,10 @@ pub fn apply_brush_dab(
                     }
                 }
             }
-            height_modified = true;
+            region_modified = true;
         }
         ToolKind::StampBrush => {
-            let amp = settings.strength * 3.8 * dt_scale * sign;
+            let amp = settings.strength * 3.4 * dt_scale * sign;
             for z in min_z..=max_z {
                 for x in min_x..=max_x {
                     let w = eval_weight(x, z, true);
@@ -216,7 +278,7 @@ pub fn apply_brush_dab(
                     }
                 }
             }
-            height_modified = true;
+            region_modified = true;
         }
         ToolKind::Smooth => {
             let copy = world.heights.clone();
@@ -236,7 +298,7 @@ pub fn apply_brush_dab(
                     }
                 }
             }
-            height_modified = true;
+            region_modified = true;
         }
         ToolKind::Flatten => {
             let target = settings.flatten_height;
@@ -250,7 +312,7 @@ pub fn apply_brush_dab(
                     }
                 }
             }
-            height_modified = true;
+            region_modified = true;
         }
         ToolKind::Terrace => {
             let step = settings.terrace_step.max(2.0);
@@ -266,15 +328,15 @@ pub fn apply_brush_dab(
                     }
                 }
             }
-            height_modified = true;
+            region_modified = true;
         }
         ToolKind::HydraulicErode => {
             settings.erosion_seed_counter = settings.erosion_seed_counter.wrapping_add(1);
             let params = ErosionParams {
-                droplets: ((r * r * 1.4) as usize).clamp(400, 6000),
-                max_steps: 36,
-                erode_speed: 0.25 * settings.strength.clamp(0.2, 2.0),
-                deposit_speed: 0.25 * settings.strength.clamp(0.2, 2.0),
+                droplets: ((r * r * 1.2) as usize).clamp(350, 4500),
+                max_steps: 32,
+                erode_speed: 0.24 * settings.strength.clamp(0.2, 2.0),
+                deposit_speed: 0.24 * settings.strength.clamp(0.2, 2.0),
                 seed: settings.erosion_seed_counter.wrapping_mul(7919),
                 ..Default::default()
             };
@@ -285,28 +347,31 @@ pub fn apply_brush_dab(
                 params,
                 Some((cx, cz, r)),
             );
-            height_modified = true;
+            region_modified = true;
         }
         ToolKind::RiverWater => {
             let carve = settings.strength * 1.6 * dt_scale;
-            let base_water = world.sample_height_bilinear(cx, cz).max(world.sea_level) + 1.0;
+            let base_water = world.sea_level;
             for z in min_z..=max_z {
                 for x in min_x..=max_x {
                     let w = eval_weight(x, z, false);
                     if w > 0.0001 {
                         let idx = z * world.width + x;
                         if invert {
-                            world.water_levels[idx] = world.sea_level;
+                            world.heights[idx] = (world.heights[idx] + w * carve).clamp(-56.0, 308.0);
+                            if !world.auto_ocean {
+                                world.water_levels[idx] = -64.0;
+                            }
                         } else {
                             world.heights[idx] = (world.heights[idx] - w * carve).clamp(-56.0, 308.0);
-                            if w > 0.25 {
+                            if w > 0.20 {
                                 world.water_levels[idx] = world.water_levels[idx].max(base_water);
                             }
                         }
                     }
                 }
             }
-            height_modified = true;
+            region_modified = true;
         }
         ToolKind::BlockPaint => {
             for z in min_z..=max_z {
@@ -322,7 +387,7 @@ pub fn apply_brush_dab(
                     }
                 }
             }
-            color_only_modified = true;
+            region_modified = true;
         }
         ToolKind::BiomePaint => {
             for z in min_z..=max_z {
@@ -334,7 +399,7 @@ pub fn apply_brush_dab(
                     }
                 }
             }
-            color_only_modified = true;
+            region_modified = true;
         }
         ToolKind::ObjectScatter => {
             if invert {
@@ -350,7 +415,7 @@ pub fn apply_brush_dab(
                 }
             } else if world.objects.contains_key(&settings.selected_object_id) {
                 let mut rng = rand::thread_rng();
-                let attempts = ((r * settings.strength * 0.45) as usize).clamp(1, 14);
+                let attempts = ((r * settings.strength * 0.4) as usize).clamp(1, 12);
                 let min_dist_sq = settings.scatter_spacing.max(2.0).powi(2);
                 let mut added = false;
 
@@ -370,7 +435,7 @@ pub fn apply_brush_dab(
                     let iz = pz.round() as usize;
                     let idx = iz * world.width + ix;
                     let h = world.heights[idx];
-                    let wl = world.water_levels[idx].max(world.sea_level);
+                    let wl = world.effective_water_level(ix, iz);
                     if h < wl || world.slopes_deg[idx] > settings.scatter_max_slope {
                         continue;
                     }
@@ -395,11 +460,12 @@ pub fn apply_brush_dab(
                 }
             }
         }
+        ToolKind::PathBridge | ToolKind::ModelPlace => {
+            // Handled via click interactions in app.rs
+        }
     }
 
-    if height_modified {
-        world.recompute_all_cached();
-    } else if color_only_modified {
-        world.recompute_colors_only();
+    if region_modified {
+        world.recompute_region(min_x, max_x, min_z, max_z);
     }
 }

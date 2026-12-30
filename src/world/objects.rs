@@ -1,9 +1,11 @@
 use crate::world::blocks::block_color;
+use glam::{EulerRot, Mat4, Vec3};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet, VecDeque};
 
-/// A single voxel inside a 3D schematic / object asset.
+/// A single voxel inside a 3D schematic / model / editable object.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VoxelCell {
     pub x: i32,
@@ -18,6 +20,7 @@ pub enum ObjectCategory {
     Rock,
     Ruin,
     Structure,
+    ImportedModel,
     CustomSchematic,
 }
 
@@ -28,12 +31,13 @@ impl ObjectCategory {
             Self::Rock => "Rocks & Boulders",
             Self::Ruin => "Ruins & Props",
             Self::Structure => "Structures",
-            Self::CustomSchematic => "Imported Schematics",
+            Self::ImportedModel => "3D Models (.obj / .glb / .stl)",
+            Self::CustomSchematic => "Schematics (.schem / .bo2)",
         }
     }
 }
 
-/// Reusable 3D Minecraft voxel object (from `.schem`, `.schematic`, `.bo2`, or procedural preset).
+/// Reusable 3D Minecraft voxel asset (from `.obj`, `.glb`, `.stl`, `.schem`, `.bo2`, or procedural preset).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VoxelObject {
     pub id: String,
@@ -43,7 +47,6 @@ pub struct VoxelObject {
     pub voxels: Vec<VoxelCell>,
     pub min_bounds: [i32; 3],
     pub max_bounds: [i32; 3],
-    /// Representative preview color for 3D scatter icons / bounding volumes
     pub accent_color: [f32; 3],
 }
 
@@ -110,20 +113,17 @@ impl VoxelObject {
     }
 }
 
-/// An instance of a `VoxelObject` placed on the terrain.
+/// Lightweight scattered prop instance (trees/rocks brushed onto terrain).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlacedObject {
     pub object_id: String,
     pub x: f32,
     pub z: f32,
-    /// Rotation in 90-degree increments (0, 1, 2, 3)
     pub rotation: u8,
-    /// Vertical sink offset (negative embeds roots into slopes)
     pub y_offset: i32,
 }
 
 impl PlacedObject {
-    /// Rotate local `(dx, dz)` around origin by `self.rotation * 90°`.
     #[inline]
     pub fn rotate_xz(&self, dx: i32, dz: i32) -> (i32, i32) {
         match self.rotation & 3 {
@@ -133,6 +133,411 @@ impl PlacedObject {
             _ => (dz, -dx),
         }
     }
+}
+
+/// Blender-style live, non-destructive 3D Scene Object inside the Minecraft world!
+/// Supports arbitrary 3D position, Pitch/Yaw/Roll rotation, per-axis scale, mirroring,
+/// block material remapping, and Tab Edit Mode voxel sculpting.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SceneObject {
+    pub uid: u64,
+    pub name: String,
+    pub source_asset_id: String,
+    pub visible: bool,
+    pub position: [f32; 3],
+    /// Pitch (X), Yaw (Y), Roll (Z) in degrees
+    pub rotation_deg: [f32; 3],
+    /// Scale multiplier per axis (default [1.0, 1.0, 1.0])
+    pub scale: [f32; 3],
+    pub mirror_x: bool,
+    pub mirror_z: bool,
+    /// Live block material remapping (original block ID -> replacement block ID)
+    pub block_remaps: HashMap<String, String>,
+    /// Populated when edited directly in Blender-style Edit Mode (overrides `source_asset_id` voxels)
+    pub custom_voxels: Option<Vec<VoxelCell>>,
+}
+
+impl SceneObject {
+    pub fn new(uid: u64, name: impl Into<String>, asset_id: impl Into<String>, pos: Vec3) -> Self {
+        Self {
+            uid,
+            name: name.into(),
+            source_asset_id: asset_id.into(),
+            visible: true,
+            position: [pos.x.round(), pos.y.round(), pos.z.round()],
+            rotation_deg: [0.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            mirror_x: false,
+            mirror_z: false,
+            block_remaps: HashMap::new(),
+            custom_voxels: None,
+        }
+    }
+
+    pub fn base_voxels<'a>(&'a self, library: &'a HashMap<String, VoxelObject>) -> &'a [VoxelCell] {
+        if let Some(ref custom) = self.custom_voxels {
+            custom.as_slice()
+        } else if let Some(asset) = library.get(&self.source_asset_id) {
+            asset.voxels.as_slice()
+        } else {
+            &[]
+        }
+    }
+
+    pub fn ensure_custom_voxels(&mut self, library: &HashMap<String, VoxelObject>) {
+        if self.custom_voxels.is_none() {
+            let src = library
+                .get(&self.source_asset_id)
+                .map(|a| a.voxels.clone())
+                .unwrap_or_default();
+            self.custom_voxels = Some(src);
+        }
+    }
+
+    /// Model-to-world transform matrix for this scene object.
+    pub fn model_matrix(&self) -> Mat4 {
+        let sx = self.scale[0].clamp(0.1, 10.0) * if self.mirror_x { -1.0 } else { 1.0 };
+        let sy = self.scale[1].clamp(0.1, 10.0);
+        let sz = self.scale[2].clamp(0.1, 10.0) * if self.mirror_z { -1.0 } else { 1.0 };
+        let rot = glam::Quat::from_euler(
+            EulerRot::YXZ,
+            self.rotation_deg[1].to_radians(),
+            self.rotation_deg[0].to_radians(),
+            self.rotation_deg[2].to_radians(),
+        );
+        Mat4::from_scale_rotation_translation(
+            Vec3::new(sx, sy, sz),
+            rot,
+            Vec3::from_array(self.position),
+        )
+    }
+
+    /// Compute transformed world-space integer voxels `(wx, wy, wz, block_id)` using inverse-mapping
+    /// so arbitrary rotations & scaling never leave holes between blocks!
+    pub fn resolve_world_voxels(
+        &self,
+        library: &HashMap<String, VoxelObject>,
+    ) -> Vec<(i32, i32, i32, String)> {
+        let src = self.base_voxels(library);
+        if src.is_empty() {
+            return Vec::new();
+        }
+
+        let is_identity_rot_scale = self.rotation_deg[0].abs() < 0.01
+            && self.rotation_deg[1].abs() < 0.01
+            && self.rotation_deg[2].abs() < 0.01
+            && (self.scale[0] - 1.0).abs() < 0.01
+            && (self.scale[1] - 1.0).abs() < 0.01
+            && (self.scale[2] - 1.0).abs() < 0.01
+            && !self.mirror_x
+            && !self.mirror_z;
+
+        let remap = |bid: &str| -> String {
+            self.block_remaps
+                .get(bid)
+                .cloned()
+                .unwrap_or_else(|| bid.to_string())
+        };
+
+        if is_identity_rot_scale {
+            let ox = self.position[0].round() as i32;
+            let oy = self.position[1].round() as i32;
+            let oz = self.position[2].round() as i32;
+            return src
+                .iter()
+                .map(|c| (ox + c.x, oy + c.y, oz + c.z, remap(&c.block_id)))
+                .collect();
+        }
+
+        // Build lookup map of local voxels and compute local AABB
+        let mut local_map: HashMap<(i32, i32, i32), &str> = HashMap::with_capacity(src.len());
+        let mut min_l = Vec3::splat(f32::MAX);
+        let mut max_l = Vec3::splat(f32::MIN);
+        for c in src {
+            local_map.insert((c.x, c.y, c.z), c.block_id.as_str());
+            min_l = min_l.min(Vec3::new(c.x as f32, c.y as f32, c.z as f32));
+            max_l = max_l.max(Vec3::new(c.x as f32, c.y as f32, c.z as f32));
+        }
+
+        let mat = self.model_matrix();
+        let inv = mat.inverse();
+
+        // Transform the 8 corners of the local AABB to find tight world AABB
+        let mut w_min = Vec3::splat(f32::MAX);
+        let mut w_max = Vec3::splat(f32::MIN);
+        for &cx in &[min_l.x - 0.5, max_l.x + 0.5] {
+            for &cy in &[min_l.y - 0.5, max_l.y + 0.5] {
+                for &cz in &[min_l.z - 0.5, max_l.z + 0.5] {
+                    let wp = mat.transform_point3(Vec3::new(cx, cy, cz));
+                    w_min = w_min.min(wp);
+                    w_max = w_max.max(wp);
+                }
+            }
+        }
+
+        let min_x = w_min.x.floor() as i32;
+        let max_x = w_max.x.ceil() as i32;
+        let min_y = w_min.y.floor() as i32;
+        let max_y = w_max.y.ceil() as i32;
+        let min_z = w_min.z.floor() as i32;
+        let max_z = w_max.z.ceil() as i32;
+
+        // Safety cap on volume iteration for giant scale factors
+        let vol = ((max_x - min_x + 1).max(0) as i64)
+            * ((max_y - min_y + 1).max(0) as i64)
+            * ((max_z - min_z + 1).max(0) as i64);
+
+        if vol > 2_000_000 {
+            // Forward-splat fallback if user scaled an enormous object to 10x
+            let mut dedup: HashMap<(i32, i32, i32), String> = HashMap::new();
+            for c in src {
+                let wp = mat.transform_point3(Vec3::new(c.x as f32, c.y as f32, c.z as f32));
+                dedup.insert(
+                    (wp.x.round() as i32, wp.y.round() as i32, wp.z.round() as i32),
+                    remap(&c.block_id),
+                );
+            }
+            return dedup
+                .into_iter()
+                .map(|((x, y, z), b)| (x, y, z, b))
+                .collect();
+        }
+
+        let mut out = Vec::with_capacity(src.len());
+        for wy in min_y..=max_y {
+            for wz in min_z..=max_z {
+                for wx in min_x..=max_x {
+                    let lp = inv.transform_point3(Vec3::new(wx as f32, wy as f32, wz as f32));
+                    let key = (lp.x.round() as i32, lp.y.round() as i32, lp.z.round() as i32);
+                    if let Some(&bid) = local_map.get(&key) {
+                        out.push((wx, wy, wz, remap(bid)));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// World-space bounding box `(min, max)` for selection wireframe & gizmo positioning.
+    pub fn world_bounds(&self, library: &HashMap<String, VoxelObject>) -> (Vec3, Vec3) {
+        let src = self.base_voxels(library);
+        if src.is_empty() {
+            let p = Vec3::from_array(self.position);
+            return (p - Vec3::splat(1.0), p + Vec3::splat(1.0));
+        }
+        let mut min_l = Vec3::splat(f32::MAX);
+        let mut max_l = Vec3::splat(f32::MIN);
+        for c in src {
+            min_l = min_l.min(Vec3::new(c.x as f32, c.y as f32, c.z as f32));
+            max_l = max_l.max(Vec3::new(c.x as f32 + 1.0, c.y as f32 + 1.0, c.z as f32 + 1.0));
+        }
+        let mat = self.model_matrix();
+        let mut w_min = Vec3::splat(f32::MAX);
+        let mut w_max = Vec3::splat(f32::MIN);
+        for &cx in &[min_l.x, max_l.x] {
+            for &cy in &[min_l.y, max_l.y] {
+                for &cz in &[min_l.z, max_l.z] {
+                    let wp = mat.transform_point3(Vec3::new(cx, cy, cz));
+                    w_min = w_min.min(wp);
+                    w_max = w_max.max(wp);
+                }
+            }
+        }
+        (w_min, w_max)
+    }
+
+    /// Edit Mode: set or add a voxel in local object coordinates.
+    pub fn edit_set_voxel(
+        &mut self,
+        library: &HashMap<String, VoxelObject>,
+        lx: i32,
+        ly: i32,
+        lz: i32,
+        block_id: String,
+    ) {
+        self.ensure_custom_voxels(library);
+        if let Some(ref mut vox) = self.custom_voxels {
+            if let Some(existing) = vox.iter_mut().find(|c| c.x == lx && c.y == ly && c.z == lz) {
+                existing.block_id = block_id;
+            } else {
+                vox.push(VoxelCell {
+                    x: lx,
+                    y: ly,
+                    z: lz,
+                    block_id,
+                });
+            }
+        }
+    }
+
+    /// Edit Mode: remove a voxel in local object coordinates.
+    pub fn edit_remove_voxel(
+        &mut self,
+        library: &HashMap<String, VoxelObject>,
+        lx: i32,
+        ly: i32,
+        lz: i32,
+    ) -> bool {
+        self.ensure_custom_voxels(library);
+        if let Some(ref mut vox) = self.custom_voxels {
+            let before = vox.len();
+            vox.retain(|c| !(c.x == lx && c.y == ly && c.z == lz));
+            return vox.len() != before;
+        }
+        false
+    }
+
+    /// Edit Mode: flood-replace all connected voxels matching the clicked block material.
+    pub fn edit_flood_replace(
+        &mut self,
+        library: &HashMap<String, VoxelObject>,
+        start: (i32, i32, i32),
+        new_block: &str,
+    ) -> usize {
+        self.ensure_custom_voxels(library);
+        let Some(ref mut vox) = self.custom_voxels else {
+            return 0;
+        };
+        let mut idx_map: HashMap<(i32, i32, i32), usize> = HashMap::with_capacity(vox.len());
+        for (i, c) in vox.iter().enumerate() {
+            idx_map.insert((c.x, c.y, c.z), i);
+        }
+        let Some(&start_idx) = idx_map.get(&start) else {
+            return 0;
+        };
+        let target_block = vox[start_idx].block_id.clone();
+        if target_block == new_block {
+            return 0;
+        }
+
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
+        queue.push_back(start);
+        visited.insert(start);
+        let mut replaced = 0usize;
+
+        while let Some((x, y, z)) = queue.pop_front() {
+            if let Some(&i) = idx_map.get(&(x, y, z)) {
+                if vox[i].block_id == target_block {
+                    vox[i].block_id = new_block.to_string();
+                    replaced += 1;
+                    for (dx, dy, dz) in [
+                        (1, 0, 0),
+                        (-1, 0, 0),
+                        (0, 1, 0),
+                        (0, -1, 0),
+                        (0, 0, 1),
+                        (0, 0, -1),
+                    ] {
+                        let nb = (x + dx, y + dy, z + dz);
+                        if !visited.contains(&nb) && idx_map.contains_key(&nb) {
+                            visited.insert(nb);
+                            queue.push_back(nb);
+                        }
+                    }
+                }
+            }
+        }
+        replaced
+    }
+
+    /// Raycast in world space against this object's transformed voxels.
+    /// Returns `(world_voxel_pos, hit_face_normal, local_voxel_pos, block_id)`.
+    pub fn raycast_voxels(
+        &self,
+        library: &HashMap<String, VoxelObject>,
+        origin: Vec3,
+        dir: Vec3,
+    ) -> Option<([i32; 3], [i32; 3], [i32; 3], String)> {
+        let dir = dir.normalize_or_zero();
+        if dir.length_squared() < 1e-6 {
+            return None;
+        }
+        let inv = self.model_matrix().inverse();
+        let src = self.base_voxels(library);
+        let mut local_map: HashMap<(i32, i32, i32), &str> = HashMap::with_capacity(src.len());
+        for c in src {
+            local_map.insert((c.x, c.y, c.z), c.block_id.as_str());
+        }
+
+        let (bmin, bmax) = self.world_bounds(library);
+        let expanded_min = bmin - Vec3::splat(2.0);
+        let expanded_max = bmax + Vec3::splat(2.0);
+
+        let (t_start, t_end) = ray_aabb_intersect(origin, dir, expanded_min, expanded_max)?;
+        let mut t = t_start.max(0.1);
+        let step = 0.25f32;
+        let mut prev_world = [i32::MIN; 3];
+
+        while t <= t_end {
+            let p = origin + dir * t;
+            let wx = p.x.floor() as i32;
+            let wy = p.y.floor() as i32;
+            let wz = p.z.floor() as i32;
+            let lp = inv.transform_point3(Vec3::new(wx as f32, wy as f32, wz as f32));
+            let lx = lp.x.round() as i32;
+            let ly = lp.y.round() as i32;
+            let lz = lp.z.round() as i32;
+            if let Some(&bid) = local_map.get(&(lx, ly, lz)) {
+                let normal = if prev_world[0] != i32::MIN {
+                    [
+                        (prev_world[0] - wx).clamp(-1, 1),
+                        (prev_world[1] - wy).clamp(-1, 1),
+                        (prev_world[2] - wz).clamp(-1, 1),
+                    ]
+                } else {
+                    [0, 1, 0]
+                };
+                let effective = self
+                    .block_remaps
+                    .get(bid)
+                    .cloned()
+                    .unwrap_or_else(|| bid.to_string());
+                return Some(([wx, wy, wz], normal, [lx, ly, lz], effective));
+            }
+            prev_world = [wx, wy, wz];
+            t += step;
+        }
+        None
+    }
+
+    /// Collect all unique block IDs used in this object (for the Material Remapper UI).
+    pub fn unique_block_ids(&self, library: &HashMap<String, VoxelObject>) -> Vec<String> {
+        let mut set: HashSet<&str> = HashSet::new();
+        for c in self.base_voxels(library) {
+            set.insert(c.block_id.as_str());
+        }
+        let mut out: Vec<String> = set.into_iter().map(|s| s.to_string()).collect();
+        out.sort();
+        out
+    }
+}
+
+pub fn ray_aabb_intersect(origin: Vec3, dir: Vec3, bmin: Vec3, bmax: Vec3) -> Option<(f32, f32)> {
+    let mut tmin = 0.0f32;
+    let mut tmax = 5000.0f32;
+    for i in 0..3 {
+        let o = origin[i];
+        let d = dir[i];
+        if d.abs() < 1e-6 {
+            if o < bmin[i] || o > bmax[i] {
+                return None;
+            }
+        } else {
+            let inv_d = 1.0 / d;
+            let mut t1 = (bmin[i] - o) * inv_d;
+            let mut t2 = (bmax[i] - o) * inv_d;
+            if t1 > t2 {
+                std::mem::swap(&mut t1, &mut t2);
+            }
+            tmin = tmin.max(t1);
+            tmax = tmax.min(t2);
+            if tmin > tmax {
+                return None;
+            }
+        }
+    }
+    Some((tmin, tmax))
 }
 
 /// Build the rich built-in procedural 3D object library (trees, rocks, ruins, structures).
@@ -156,7 +561,6 @@ fn generate_alpine_spruce(id: &str, name: &str, seed: u64) -> VoxelObject {
     let mut voxels = Vec::new();
     let height = 16;
 
-    // Trunk + roots
     for y in -2..height {
         voxels.push(VoxelCell {
             x: 0,
@@ -166,21 +570,10 @@ fn generate_alpine_spruce(id: &str, name: &str, seed: u64) -> VoxelObject {
         });
     }
     for (rx, rz) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
-        voxels.push(VoxelCell {
-            x: rx,
-            y: 0,
-            z: rz,
-            block_id: "minecraft:spruce_log".into(),
-        });
-        voxels.push(VoxelCell {
-            x: rx,
-            y: -1,
-            z: rz,
-            block_id: "minecraft:spruce_log".into(),
-        });
+        voxels.push(VoxelCell { x: rx, y: 0, z: rz, block_id: "minecraft:spruce_log".into() });
+        voxels.push(VoxelCell { x: rx, y: -1, z: rz, block_id: "minecraft:spruce_log".into() });
     }
 
-    // Layered conical needles
     for y in 3..=height + 2 {
         let t = (y - 3) as f32 / (height as f32);
         let tier_wave = if y % 2 == 0 { 1.0 } else { 0.68 };
@@ -204,14 +597,13 @@ fn generate_alpine_spruce(id: &str, name: &str, seed: u64) -> VoxelObject {
         }
     }
 
-    VoxelObject::from_voxels(id, name, ObjectCategory::Tree, "Built-in Procedural", voxels)
+    VoxelObject::from_voxels(id, name, ObjectCategory::Tree, "Built-in", voxels)
 }
 
 fn generate_oak_tree(id: &str, name: &str, seed: u64) -> VoxelObject {
     let mut rng = StdRng::seed_from_u64(seed);
     let mut voxels = Vec::new();
 
-    // Thick gnarled base + trunk
     for y in -2..8 {
         voxels.push(VoxelCell { x: 0, y, z: 0, block_id: "minecraft:oak_log".into() });
         if y <= 2 {
@@ -223,7 +615,6 @@ fn generate_oak_tree(id: &str, name: &str, seed: u64) -> VoxelObject {
         }
     }
 
-    // Branch clusters + leaf crowns
     let crowns = [
         (0, 9, 0, 3.6f32),
         (-2, 7, 1, 2.7),
@@ -232,7 +623,6 @@ fn generate_oak_tree(id: &str, name: &str, seed: u64) -> VoxelObject {
         (-1, 8, -2, 2.4),
     ];
     for &(cx, cy, cz, rad) in &crowns {
-        // Connect branch
         let steps = 4;
         for s in 1..=steps {
             let bx = (cx * s) / steps;
@@ -263,14 +653,13 @@ fn generate_oak_tree(id: &str, name: &str, seed: u64) -> VoxelObject {
         }
     }
 
-    VoxelObject::from_voxels(id, name, ObjectCategory::Tree, "Built-in Procedural", voxels)
+    VoxelObject::from_voxels(id, name, ObjectCategory::Tree, "Built-in", voxels)
 }
 
 fn generate_cherry_tree(id: &str, name: &str, seed: u64) -> VoxelObject {
     let mut rng = StdRng::seed_from_u64(seed);
     let mut voxels = Vec::new();
 
-    // Sweeping angled trunk
     for y in -1..7 {
         let lean_x = if y > 3 { 1 } else { 0 };
         voxels.push(VoxelCell {
@@ -300,14 +689,13 @@ fn generate_cherry_tree(id: &str, name: &str, seed: u64) -> VoxelObject {
         }
     }
 
-    VoxelObject::from_voxels(id, name, ObjectCategory::Tree, "Built-in Procedural", voxels)
+    VoxelObject::from_voxels(id, name, ObjectCategory::Tree, "Built-in", voxels)
 }
 
 fn generate_jungle_giant(id: &str, name: &str, seed: u64) -> VoxelObject {
     let mut rng = StdRng::seed_from_u64(seed);
     let mut voxels = Vec::new();
 
-    // 2x2 towering trunk
     for y in -2..19 {
         for dx in 0..=1 {
             for dz in 0..=1 {
@@ -320,7 +708,6 @@ fn generate_jungle_giant(id: &str, name: &str, seed: u64) -> VoxelObject {
             }
         }
     }
-    // Wide flat rainforest canopy
     for dy in -1..=3 {
         let rad = match dy {
             -1 => 4.2f32,
@@ -345,7 +732,7 @@ fn generate_jungle_giant(id: &str, name: &str, seed: u64) -> VoxelObject {
         }
     }
 
-    VoxelObject::from_voxels(id, name, ObjectCategory::Tree, "Built-in Procedural", voxels)
+    VoxelObject::from_voxels(id, name, ObjectCategory::Tree, "Built-in", voxels)
 }
 
 fn generate_mossy_boulder(id: &str, name: &str, seed: u64) -> VoxelObject {
@@ -370,7 +757,7 @@ fn generate_mossy_boulder(id: &str, name: &str, seed: u64) -> VoxelObject {
             }
         }
     }
-    VoxelObject::from_voxels(id, name, ObjectCategory::Rock, "Built-in Procedural", voxels)
+    VoxelObject::from_voxels(id, name, ObjectCategory::Rock, "Built-in", voxels)
 }
 
 fn generate_basalt_spire(id: &str, name: &str, seed: u64) -> VoxelObject {
@@ -397,7 +784,7 @@ fn generate_basalt_spire(id: &str, name: &str, seed: u64) -> VoxelObject {
             }
         }
     }
-    VoxelObject::from_voxels(id, name, ObjectCategory::Rock, "Built-in Procedural", voxels)
+    VoxelObject::from_voxels(id, name, ObjectCategory::Rock, "Built-in", voxels)
 }
 
 fn generate_ancient_ruin(id: &str, name: &str, seed: u64) -> VoxelObject {
@@ -411,7 +798,6 @@ fn generate_ancient_ruin(id: &str, name: &str, seed: u64) -> VoxelObject {
         }
     };
 
-    // Two weathered pillars + crumbling arch lintel
     for &px in &[-3, 3] {
         for y in -2..=7 {
             for dx in 0..=1 {
@@ -432,7 +818,7 @@ fn generate_ancient_ruin(id: &str, name: &str, seed: u64) -> VoxelObject {
     for x in -3..=4 {
         for y in 6..=8 {
             if y == 8 && (x == 0 || x == 1) {
-                continue; // broken keystone gap
+                continue;
             }
             voxels.push(VoxelCell { x, y, z: 0, block_id: pick_brick(&mut rng) });
             if rng.gen_bool(0.75) {
@@ -441,7 +827,7 @@ fn generate_ancient_ruin(id: &str, name: &str, seed: u64) -> VoxelObject {
         }
     }
 
-    VoxelObject::from_voxels(id, name, ObjectCategory::Ruin, "Built-in Procedural", voxels)
+    VoxelObject::from_voxels(id, name, ObjectCategory::Ruin, "Built-in", voxels)
 }
 
 fn generate_watchtower(id: &str, name: &str, seed: u64) -> VoxelObject {
@@ -455,10 +841,9 @@ fn generate_watchtower(id: &str, name: &str, seed: u64) -> VoxelObject {
                 let is_edge = x.abs() == half || z.abs() == half;
                 let is_floor = y == 0 || y == 5 || y == 10;
                 if y == 12 && !((x + z).rem_euclid(2) == 0 && is_edge) {
-                    continue; // Crenellations
+                    continue;
                 }
                 if is_edge || is_floor {
-                    // Doorway
                     if x == 0 && z == half && (1..=2).contains(&y) {
                         continue;
                     }
@@ -476,10 +861,9 @@ fn generate_watchtower(id: &str, name: &str, seed: u64) -> VoxelObject {
             }
         }
     }
-    // Beacon lantern at top center
     voxels.push(VoxelCell { x: 0, y: 11, z: 0, block_id: "minecraft:lantern".into() });
 
-    VoxelObject::from_voxels(id, name, ObjectCategory::Structure, "Built-in Procedural", voxels)
+    VoxelObject::from_voxels(id, name, ObjectCategory::Structure, "Built-in", voxels)
 }
 
 fn generate_giant_mushroom(id: &str, name: &str, _seed: u64) -> VoxelObject {
@@ -501,7 +885,7 @@ fn generate_giant_mushroom(id: &str, name: &str, _seed: u64) -> VoxelObject {
             }
         }
     }
-    VoxelObject::from_voxels(id, name, ObjectCategory::Tree, "Built-in Procedural", voxels)
+    VoxelObject::from_voxels(id, name, ObjectCategory::Tree, "Built-in", voxels)
 }
 
 fn generate_amethyst_cluster(id: &str, name: &str, _seed: u64) -> VoxelObject {
@@ -524,5 +908,5 @@ fn generate_amethyst_cluster(id: &str, name: &str, _seed: u64) -> VoxelObject {
             }
         }
     }
-    VoxelObject::from_voxels(id, name, ObjectCategory::Rock, "Built-in Procedural", voxels)
+    VoxelObject::from_voxels(id, name, ObjectCategory::Rock, "Built-in", voxels)
 }

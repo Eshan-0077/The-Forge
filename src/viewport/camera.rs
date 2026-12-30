@@ -98,4 +98,20 @@ impl OrbitCamera {
         let far = far_p.truncate() / far_p.w.max(1e-6);
         (near, (far - near).normalize_or_zero())
     }
+
+    /// Project a 3D world point into 2D local viewport pixel coordinates `[x, y]` (top-left origin).
+    pub fn project_to_screen(&self, world_pos: Vec3, width: f32, height: f32) -> Option<[f32; 2]> {
+        let aspect = (width / height.max(1.0)).max(0.1);
+        let clip = self.view_proj(aspect) * Vec4::new(world_pos.x, world_pos.y, world_pos.z, 1.0);
+        if clip.w <= 0.001 {
+            return None;
+        }
+        let ndc = clip.truncate() / clip.w;
+        if ndc.z < -1.2 || ndc.z > 1.2 {
+            return None;
+        }
+        let sx = (ndc.x * 0.5 + 0.5) * width;
+        let sy = (0.5 - ndc.y * 0.5) * height;
+        Some([sx, sy])
+    }
 }

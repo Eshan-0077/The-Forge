@@ -1,8 +1,8 @@
 [package]
 name = "the_forge"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "The Forge — Next-gen 3D Minecraft terrain sculptor with rule-based auto-texturing, 1-click web asset sourcing, and multithreaded Anvil (.mca) & Sponge Schematic (.schem) export"
+description = "The Forge — 3D Minecraft cubic voxel world sculptor, winding path & bridge maker, and Blender-style 3D model editor with Anvil (.mca) & Sponge Schematic (.schem) export"
 license = "MIT"
 
 [dependencies]
@@ -25,7 +25,7 @@ byteorder = "1.5"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
 
-# 1-Click Web Asset Sourcing (pure Rust TLS, Windows-friendly)
+# Web Asset Sourcing (pure Rust TLS, Windows-friendly)
 ureq = { version = "2.10", default-features = false, features = ["tls", "json"] }
 
 # Native file dialogs & OS directories
