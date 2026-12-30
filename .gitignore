@@ -1,6 +1,6 @@
 /target/
 /dist/
-*.tforge
+*.forge
 *.mca
 *.schem
 *.zip

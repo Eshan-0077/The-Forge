@@ -1,22 +1,22 @@
 use byteorder::{BigEndian, ReadBytesExt};
 use std::io::Cursor;
-use terraforge::assets::dem::{decode_terrarium_png, lat_lon_to_tile};
-use terraforge::assets::web_hub::normalize_github_blob_url;
-use terraforge::export::anvil::{export_anvil_world, ExportOptions, MinecraftVersion};
-use terraforge::export::nbt::{
+use the_forge::assets::dem::{decode_terrarium_png, lat_lon_to_tile};
+use the_forge::assets::web_hub::normalize_github_blob_url;
+use the_forge::export::anvil::{export_anvil_world, ExportOptions, MinecraftVersion};
+use the_forge::export::nbt::{
     pack_non_spanning_longs, read_nbt_auto, write_nbt_gzip, write_nbt_zlib, CompoundBuilder, NbtTag,
 };
-use terraforge::export::schem::{export_sponge_schem, parse_bo2_text, parse_schematic_bytes};
-use terraforge::world::erosion::{apply_hydraulic_erosion, apply_thermal_erosion, ErosionParams};
-use terraforge::world::generators::TerrainPreset;
-use terraforge::world::objects::PlacedObject;
-use terraforge::world::terrain::TerrainWorld;
+use the_forge::export::schem::{export_sponge_schem, parse_bo2_text, parse_schematic_bytes};
+use the_forge::world::erosion::{apply_hydraulic_erosion, apply_thermal_erosion, ErosionParams};
+use the_forge::world::generators::TerrainPreset;
+use the_forge::world::objects::PlacedObject;
+use the_forge::world::terrain::TerrainWorld;
 
 #[test]
 fn test_nbt_roundtrip_and_bitpacking() {
     let root = CompoundBuilder::new()
         .insert("DataVersion", NbtTag::Int(3955))
-        .insert("Name", NbtTag::String("TerraForge".into()))
+        .insert("Name", NbtTag::String("The Forge".into()))
         .insert("Flag", NbtTag::Byte(1))
         .insert("Longs", NbtTag::LongArray(vec![1234567890123456, -42]))
         .insert(
@@ -43,7 +43,7 @@ fn test_nbt_roundtrip_and_bitpacking() {
 #[test]
 fn test_playable_anvil_world_export_and_binary_validation() {
     let tmp = std::env::temp_dir().join(format!(
-        "terraforge_test_anvil_{}",
+        "the_forge_test_anvil_{}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&tmp);
@@ -154,7 +154,7 @@ fn test_playable_anvil_world_export_and_binary_validation() {
 
 #[test]
 fn test_sponge_schematic_export_and_reimport_roundtrip() {
-    let tmp = std::env::temp_dir().join(format!("terraforge_test_{}.schem", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("the_forge_test_{}.schem", std::process::id()));
     let mut world = TerrainWorld::new(32, 32, TerrainPreset::VolcanicIsland, 7);
     world.placed_objects.push(PlacedObject {
         object_id: "basalt_spire".into(),
@@ -229,9 +229,9 @@ version=2.0
     assert!(world.redo());
     assert!((world.heights[0] - 150.0).abs() < 0.01);
 
-    let proj_path = std::env::temp_dir().join(format!("terraforge_test_{}.tforge", std::process::id()));
-    world.save_project(&proj_path).expect("save .tforge");
-    let loaded = TerrainWorld::load_project(&proj_path).expect("load .tforge");
+    let proj_path = std::env::temp_dir().join(format!("the_forge_test_{}.forge", std::process::id()));
+    world.save_project(&proj_path).expect("save .forge");
+    let loaded = TerrainWorld::load_project(&proj_path).expect("load .forge");
     assert_eq!(loaded.width, 32);
     assert!((loaded.heights[0] - 150.0).abs() < 0.01);
     let _ = std::fs::remove_file(&proj_path);

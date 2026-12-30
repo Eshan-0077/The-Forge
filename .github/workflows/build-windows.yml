@@ -1,4 +1,4 @@
-name: Build TerraForge Windows Binary
+name: Build The Forge Windows Binary
 
 on:
   push:
@@ -26,13 +26,13 @@ jobs:
       - name: Package Windows ZIP
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist/TerraForge-Windows-x64 | Out-Null
-          Copy-Item target/release/terraforge.exe dist/TerraForge-Windows-x64/TerraForge.exe
-          Copy-Item README.md dist/TerraForge-Windows-x64/README.md
-          Compress-Archive -Path dist/TerraForge-Windows-x64/* -DestinationPath dist/TerraForge-Windows-x64.zip
+          New-Item -ItemType Directory -Force -Path dist/TheForge-Windows-x64 | Out-Null
+          Copy-Item target/release/the_forge.exe dist/TheForge-Windows-x64/TheForge.exe
+          Copy-Item README.md dist/TheForge-Windows-x64/README.md
+          Compress-Archive -Path dist/TheForge-Windows-x64/* -DestinationPath dist/TheForge-Windows-x64.zip
 
       - name: Upload Windows Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: TerraForge-Windows-x64
-          path: dist/TerraForge-Windows-x64.zip
+          name: TheForge-Windows-x64
+          path: dist/TheForge-Windows-x64.zip

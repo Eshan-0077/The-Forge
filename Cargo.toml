@@ -1,8 +1,8 @@
 [package]
-name = "terraforge"
+name = "the_forge"
 version = "0.1.0"
 edition = "2021"
-description = "Next-gen 3D Minecraft terrain sculptor with rule-based auto-texturing, 1-click web asset sourcing, and multithreaded Anvil (.mca) & Sponge Schematic (.schem) export"
+description = "The Forge — Next-gen 3D Minecraft terrain sculptor with rule-based auto-texturing, 1-click web asset sourcing, and multithreaded Anvil (.mca) & Sponge Schematic (.schem) export"
 license = "MIT"
 
 [dependencies]

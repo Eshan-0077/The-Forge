@@ -103,9 +103,9 @@ pub struct WebAssetHub {
 impl WebAssetHub {
     pub fn new() -> Self {
         let (tx, rx) = mpsc::channel();
-        let cache_dir = ProjectDirs::from("com", "TerraForge", "TerraForge")
+        let cache_dir = ProjectDirs::from("com", "TheForge", "TheForge")
             .map(|d| d.cache_dir().to_path_buf())
-            .unwrap_or_else(|| std::env::temp_dir().join("terraforge_cache"));
+            .unwrap_or_else(|| std::env::temp_dir().join("the_forge_cache"));
         let _ = fs::create_dir_all(&cache_dir);
 
         Self {
@@ -315,7 +315,7 @@ fn download_cached(url: &str, cache_dir: &Path) -> Result<Vec<u8>, String> {
 
     let agent = ureq::AgentBuilder::new()
         .timeout(std::time::Duration::from_secs(25))
-        .user_agent("TerraForge-MC/0.1 (Minecraft 3D Terrain Tool)")
+        .user_agent("TheForge-MC/0.1 (Minecraft 3D Terrain Tool)")
         .build();
     let resp = agent
         .get(url)
@@ -381,7 +381,7 @@ fn dispatch_imported_bytes(
             }
             Err(e) => {
                 let _ = tx.send(WebAssetEvent::Error(format!(
-                    "Invalid TerraForge palette JSON: {e}"
+                    "Invalid The Forge palette JSON: {e}"
                 )));
             }
         }
@@ -529,7 +529,7 @@ fn search_github_repos_sync(query: &str) -> Result<Vec<GitHubAssetRepo>, String>
     let url = format!("https://api.github.com/search/repositories?q={q}&sort=stars&per_page=10");
     let agent = ureq::AgentBuilder::new()
         .timeout(std::time::Duration::from_secs(12))
-        .user_agent("TerraForge-MC/0.1")
+        .user_agent("TheForge-MC/0.1")
         .build();
     let resp = agent
         .get(&url)
@@ -571,7 +571,7 @@ fn list_github_repo_assets(
     );
     let agent = ureq::AgentBuilder::new()
         .timeout(std::time::Duration::from_secs(15))
-        .user_agent("TerraForge-MC/0.1")
+        .user_agent("TheForge-MC/0.1")
         .build();
     let resp = agent
         .get(&url)

@@ -161,7 +161,7 @@ pub fn fetch_real_world_dem(
 
     let agent = ureq::AgentBuilder::new()
         .timeout(std::time::Duration::from_secs(18))
-        .user_agent("TerraForge-MC/0.1 (Minecraft 3D Terrain Tool)")
+        .user_agent("TheForge-MC/0.1 (Minecraft 3D Terrain Tool)")
         .build();
 
     let mut tiles: Vec<(usize, usize, Vec<f32>)> = Vec::with_capacity(4);
@@ -248,7 +248,7 @@ pub fn geocode_place(query: &str) -> Result<Vec<(String, f64, f64)>, String> {
     );
     let agent = ureq::AgentBuilder::new()
         .timeout(std::time::Duration::from_secs(12))
-        .user_agent("TerraForge-MC/0.1 (Minecraft 3D Terrain Tool)")
+        .user_agent("TheForge-MC/0.1 (Minecraft 3D Terrain Tool)")
         .build();
 
     let resp = agent

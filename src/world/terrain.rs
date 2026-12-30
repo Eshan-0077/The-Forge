@@ -48,7 +48,7 @@ pub struct TerrainSnapshot {
     pub placed_objects: Vec<PlacedObject>,
 }
 
-/// Serializable `.tforge` project file.
+/// Serializable `.forge` project file.
 #[derive(Serialize, Deserialize)]
 pub struct ProjectFile {
     pub version: u32,
@@ -126,7 +126,7 @@ impl TerrainWorld {
         }
 
         let mut world = Self {
-            name: "TerraForge_Alpine_World".to_string(),
+            name: "The_Forge_Alpine_World".to_string(),
             width,
             depth,
             min_y: -64,
@@ -551,7 +551,7 @@ impl TerrainWorld {
         None
     }
 
-    /// Save the entire project to a compressed `.tforge` file.
+    /// Save the entire project to a compressed `.forge` file.
     pub fn save_project(&self, path: &Path) -> Result<(), String> {
         let custom_objects = self.objects.values().cloned().collect();
         let proj = ProjectFile {
@@ -576,7 +576,7 @@ impl TerrainWorld {
         Ok(())
     }
 
-    /// Load a compressed `.tforge` project file.
+    /// Load a compressed `.forge` project file.
     pub fn load_project(path: &Path) -> Result<Self, String> {
         let file = File::open(path).map_err(|e| format!("Open file error: {e}"))?;
         let mut dec = GzDecoder::new(file);

@@ -141,7 +141,7 @@ pub fn export_sponge_schem(
 
     let metadata = CompoundBuilder::new()
         .insert("Name", NbtTag::String(world.name.clone()))
-        .insert("Author", NbtTag::String("TerraForge".into()))
+        .insert("Author", NbtTag::String("The Forge".into()))
         .insert("WEOffsetX", NbtTag::Int(-(w as i32 / 2)))
         .insert("WEOffsetY", NbtTag::Int(0))
         .insert("WEOffsetZ", NbtTag::Int(-(l as i32 / 2)))

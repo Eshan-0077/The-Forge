@@ -392,14 +392,14 @@ fn draw_palettes_tab(ui: &mut Ui, world: &mut TerrainWorld, status_toast: &mut S
         ui.label(RichText::new("1-Click Biome & Auto-Texturing Block Palettes").strong());
         if ui.button("Export Active Palette (.json)").clicked() {
             if let Some(path) = rfd::FileDialog::new()
-                .add_filter("TerraForge Palette", &["json"])
+                .add_filter("The Forge Palette", &["json"])
                 .set_file_name("custom_palette.json")
                 .save_file()
             {
                 let preset = crate::world::material_rules::MaterialPalettePreset {
                     id: "custom_exported".into(),
                     name: format!("{} Palette", world.name),
-                    description: "Exported custom TerraForge auto-texturing palette".into(),
+                    description: "Exported custom The Forge auto-texturing palette".into(),
                     tags: vec!["Custom".into()],
                     sea_level: world.sea_level,
                     default_biome: 0,

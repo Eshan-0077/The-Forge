@@ -1,19 +1,19 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::path::PathBuf;
-use terraforge::export::anvil::{export_anvil_world, ExportOptions, MinecraftVersion};
-use terraforge::export::schem::export_sponge_schem;
-use terraforge::ui::app::TerraForgeApp;
-use terraforge::world::erosion::{apply_hydraulic_erosion, ErosionParams};
-use terraforge::world::generators::TerrainPreset;
-use terraforge::world::objects::PlacedObject;
-use terraforge::world::terrain::TerrainWorld;
+use the_forge::export::anvil::{export_anvil_world, ExportOptions, MinecraftVersion};
+use the_forge::export::schem::export_sponge_schem;
+use the_forge::ui::app::TheForgeApp;
+use the_forge::world::erosion::{apply_hydraulic_erosion, ErosionParams};
+use the_forge::world::generators::TerrainPreset;
+use the_forge::world::objects::PlacedObject;
+use the_forge::world::terrain::TerrainWorld;
 
 fn main() -> eframe::Result<()> {
     env_logger::init();
 
     // Optional CLI mode for headless batch generation & CI verification:
-    //   terraforge --export-demo <output_dir>
+    //   the_forge --export-demo <output_dir>
     let args: Vec<String> = std::env::args().collect();
     if args.len() >= 3 && args[1] == "--export-demo" {
         let out_dir = PathBuf::from(&args[2]);
@@ -49,15 +49,15 @@ fn main() -> eframe::Result<()> {
         }
 
         let opts = ExportOptions {
-            world_name: "TerraForge_Demo_Alpine".into(),
+            world_name: "The_Forge_Demo_Alpine".into(),
             version: MinecraftVersion::Java1211,
             ..Default::default()
         };
-        let rep = export_anvil_world(&world, &out_dir.join("TerraForge_Demo_Alpine"), &opts)
+        let rep = export_anvil_world(&world, &out_dir.join("The_Forge_Demo_Alpine"), &opts)
             .expect("Anvil export failed");
         let (sw, sh, sl) = export_sponge_schem(
             &world,
-            &out_dir.join("TerraForge_Demo_Alpine.schem"),
+            &out_dir.join("The_Forge_Demo_Alpine.schem"),
             MinecraftVersion::Java1211,
             128,
         )
@@ -71,13 +71,16 @@ fn main() -> eframe::Result<()> {
             rep.placed_voxels,
             rep.elapsed_ms
         );
-        println!("Exported Sponge Schematic ({sw}x{sh}x{sl}) to {}", out_dir.join("TerraForge_Demo_Alpine.schem").display());
+        println!(
+            "Exported Sponge Schematic ({sw}x{sh}x{sl}) to {}",
+            out_dir.join("The_Forge_Demo_Alpine.schem").display()
+        );
         return Ok(());
     }
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("TerraForge — 3D Minecraft Terrain & 1-Click Asset Studio")
+            .with_title("The Forge — 3D Minecraft Terrain & 1-Click Asset Studio")
             .with_inner_size([1520.0, 920.0])
             .with_min_inner_size([1024.0, 680.0]),
         depth_buffer: 24,
@@ -87,8 +90,8 @@ fn main() -> eframe::Result<()> {
     };
 
     eframe::run_native(
-        "TerraForge",
+        "The Forge",
         native_options,
-        Box::new(|cc| Ok(Box::new(TerraForgeApp::new(cc)))),
+        Box::new(|cc| Ok(Box::new(TheForgeApp::new(cc)))),
     )
 }

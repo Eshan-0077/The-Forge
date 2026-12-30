@@ -16,7 +16,7 @@ use glam::Vec3;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-pub struct TerraForgeApp {
+pub struct TheForgeApp {
     world: TerrainWorld,
     camera: OrbitCamera,
     brush: BrushSettings,
@@ -33,7 +33,7 @@ pub struct TerraForgeApp {
     status_toast: String,
 }
 
-impl TerraForgeApp {
+impl TheForgeApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         // Sleek dark studio visuals
         let mut visuals = egui::Visuals::dark();
@@ -76,7 +76,7 @@ impl TerraForgeApp {
             stroke_active: false,
             start_time: Instant::now(),
             last_frame: Instant::now(),
-            status_toast: "Welcome to TerraForge! LMB sculpts in 3D, RMB orbits, Scroll zooms. Open the 1-Click Web Asset Hub to pull real-world Earth DEMs & schematics!".into(),
+            status_toast: "Welcome to The Forge! LMB sculpts in 3D, RMB orbits, Scroll zooms. Open the 1-Click Web Asset Hub to pull real-world Earth DEMs & schematics!".into(),
         }
     }
 
@@ -172,7 +172,7 @@ impl TerraForgeApp {
     }
 }
 
-impl eframe::App for TerraForgeApp {
+impl eframe::App for TheForgeApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let now = Instant::now();
         let dt = (now - self.last_frame).as_secs_f32().clamp(0.001, 0.1);
@@ -207,16 +207,16 @@ impl eframe::App for TerraForgeApp {
         egui::TopBottomPanel::top("top_toolbar").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("TERRAFORGE")
+                    RichText::new("THE FORGE")
                         .strong()
                         .size(16.0)
                         .color(Color32::from_rgb(100, 225, 175)),
                 );
                 ui.separator();
 
-                if ui.button("Open .tforge").clicked() {
+                if ui.button("Open .forge").clicked() {
                     if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("TerraForge Project", &["tforge"])
+                        .add_filter("The Forge Project", &["forge"])
                         .pick_file()
                     {
                         match TerrainWorld::load_project(&path) {
@@ -230,10 +230,10 @@ impl eframe::App for TerraForgeApp {
                         }
                     }
                 }
-                if ui.button("Save .tforge").clicked() {
+                if ui.button("Save .forge").clicked() {
                     if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("TerraForge Project", &["tforge"])
-                        .set_file_name(format!("{}.tforge", self.world.name))
+                        .add_filter("The Forge Project", &["forge"])
+                        .set_file_name(format!("{}.forge", self.world.name))
                         .save_file()
                     {
                         match self.world.save_project(&path) {

@@ -1,8 +1,8 @@
-# TerraForge — 3D Minecraft Terrain Sculptor & 1-Click Web Asset Studio
+# The Forge — 3D Minecraft Terrain Sculptor & 1-Click Web Asset Studio
 
-**TerraForge** is a standalone, hardware-accelerated Rust desktop application designed as a next-generation alternative to WorldPainter for **Minecraft Java Edition 1.20.4 – 1.21+**.
+**The Forge** is a standalone, hardware-accelerated Rust desktop application designed as a next-generation alternative to WorldPainter for **Minecraft Java Edition 1.20.4 – 1.21+**.
 
-## Why TerraForge Beats WorldPainter
+## Why The Forge Beats WorldPainter
 
 - **Real-Time 3D Sculpting & Painting Viewport** — Sculpt mountains, carve rivers, paint blocks/biomes, and scatter 3D objects directly in an interactive OpenGL 3.3 3D viewport with dynamic sunlight, animated water, live projected 3D brush rings, and 16×16 chunk grid overlay (plus a 1-click Top-Down 2D camera preset).
 - **1-Click Web Asset Hub** — Source assets directly from the web without leaving the app:
@@ -19,13 +19,13 @@
 ## Building & Running on Windows
 
 1. Install Rust via [rustup.rs](https://rustup.rs) (select the default `x86_64-pc-windows-msvc` toolchain).
-2. Open PowerShell in the `terraforge` directory and run:
+2. Open PowerShell in the `The-Forge` directory and run:
 
 ```powershell
 # Run immediately in release mode (recommended for 60 FPS sculpting & fast chunk export)
 cargo run --release
 
-# Or build a standalone distributable TerraForge.exe + ZIP bundle:
+# Or build a standalone distributable TheForge.exe + ZIP bundle:
 .\build-windows.ps1
 ```
 

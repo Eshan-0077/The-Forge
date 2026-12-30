@@ -64,7 +64,7 @@ pub struct ExportOptions {
 impl Default for ExportOptions {
     fn default() -> Self {
         Self {
-            world_name: "TerraForge_World".to_string(),
+            world_name: "The_Forge_World".to_string(),
             version: MinecraftVersion::Java1211,
             creative_mode: true,
             allow_cheats: true,
@@ -314,7 +314,7 @@ fn sanitize_folder_name(name: &str) -> String {
         })
         .collect();
     if cleaned.is_empty() {
-        "TerraForge_World".to_string()
+        "The_Forge_World".to_string()
     } else {
         cleaned
     }
