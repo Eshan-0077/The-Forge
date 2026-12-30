@@ -44,8 +44,10 @@ cargo run --release
 
 | Input | Action |
 |---|---|
-| `Left Click / Drag` | Sculpt terrain, paint blocks/biomes, place path waypoints, select/place 3D models, or edit voxels in Edit Mode |
+| `Left Click / Drag` | Sculpt terrain, paint blocks/biomes, place path waypoints, drag 3D gizmo arrows/rings, select/place 3D models, or edit voxels in Edit Mode |
 | `Shift + Left Drag / Click` | Invert tool (Lower terrain into Ocean, erase block overrides, delete voxels in Edit Mode) |
+| `G` / `R` / `S` (Object Mode) | Grab/Move, Rotate, or Scale selected 3D model live with mouse (`X` / `Y` / `Z` locks axis, `Shift` fine precision, `LMB`/`Enter` confirms, `Esc`/`RMB` cancels) |
+| `Shift + D` (Object Mode) | Duplicate selected 3D model and move immediately |
 | `Tab` | Toggle **Object Mode** ↔ **Voxel Edit Mode** on the selected 3D model |
 | `Alt + Left Click` (Edit Mode) | Eyedropper — sample any block on the selected model |
 | `Delete` (Object Mode) | Remove selected 3D model from scene |

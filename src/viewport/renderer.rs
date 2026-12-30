@@ -557,19 +557,93 @@ pub fn push_wireframe_box(
     }
 }
 
-/// Push a Blender-style RGB X/Y/Z 3D Transform Gizmo centered at `origin`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GizmoMode {
+    Move,
+    Rotate,
+    Scale,
+}
+
+impl GizmoMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Move => "Move (G)",
+            Self::Rotate => "Rotate (R)",
+            Self::Scale => "Scale (S)",
+        }
+    }
+}
+
+/// Push a rich Blender/Axiom-style 3D Transform Gizmo (Move arrows, Rotate rings, or Scale handles)
+/// with active/hovered axis highlight and optional long guide rail!
 pub fn push_transform_gizmo(
     lines: &mut Vec<([f32; 3], [f32; 3], [f32; 3])>,
     origin: Vec3,
     axis_len: f32,
+    mode: GizmoMode,
+    highlight_axis: Option<usize>,
+    show_guide_rail: bool,
 ) {
-    let o = origin.to_array();
-    // Red X axis
-    lines.push((o, [origin.x + axis_len, origin.y, origin.z], [0.98, 0.24, 0.24]));
-    // Green Y axis
-    lines.push((o, [origin.x, origin.y + axis_len, origin.z], [0.28, 0.96, 0.34]));
-    // Blue Z axis
-    lines.push((o, [origin.x, origin.y, origin.z + axis_len], [0.28, 0.56, 1.0]));
+    let axes = [Vec3::X, Vec3::Y, Vec3::Z];
+    let base_colors = [
+        [0.98f32, 0.24, 0.24], // Red X
+        [0.26, 0.96, 0.34],    // Green Y
+        [0.28, 0.56, 1.0],     // Blue Z
+    ];
+    let hi_color = [1.0f32, 0.94, 0.24];
+
+    for axis_idx in 0..3 {
+        let dir = axes[axis_idx];
+        let is_hi = highlight_axis == Some(axis_idx);
+        let col = if is_hi { hi_color } else { base_colors[axis_idx] };
+        let o = origin.to_array();
+        let tip = origin + dir * axis_len;
+        let t_arr = tip.to_array();
+
+        // Optional infinite-style axis lock guide rail
+        if show_guide_rail && is_hi {
+            let g0 = (origin - dir * 180.0).to_array();
+            let g1 = (origin + dir * 180.0).to_array();
+            lines.push((g0, g1, col));
+        }
+
+        // Main axis shaft
+        lines.push((o, t_arr, col));
+
+        let (u_vec, v_vec) = match axis_idx {
+            0 => (Vec3::Y, Vec3::Z),
+            1 => (Vec3::X, Vec3::Z),
+            _ => (Vec3::X, Vec3::Y),
+        };
+
+        match mode {
+            GizmoMode::Move => {
+                // Crisp 4-fin arrowhead cone at tip
+                let head_base = origin + dir * (axis_len * 0.80);
+                let head_rad = axis_len * 0.11;
+                for perp in [u_vec, -u_vec, v_vec, -v_vec] {
+                    lines.push((t_arr, (head_base + perp * head_rad).to_array(), col));
+                }
+            }
+            GizmoMode::Rotate => {
+                // 32-segment circular rotation ring perpendicular to this axis
+                let segs = 32usize;
+                let r = axis_len * 0.92;
+                for s in 0..segs {
+                    let a0 = (s as f32 / segs as f32) * std::f32::consts::TAU;
+                    let a1 = ((s + 1) as f32 / segs as f32) * std::f32::consts::TAU;
+                    let p0 = origin + (u_vec * a0.cos() + v_vec * a0.sin()) * r;
+                    let p1 = origin + (u_vec * a1.cos() + v_vec * a1.sin()) * r;
+                    lines.push((p0.to_array(), p1.to_array(), col));
+                }
+            }
+            GizmoMode::Scale => {
+                // Mini wireframe handle cube at tip of each axis
+                let h = axis_len * 0.08;
+                push_wireframe_box(lines, tip - Vec3::splat(h), tip + Vec3::splat(h), col);
+            }
+        }
+    }
 }
 
 unsafe fn create_voxel_vao(gl: &glow::Context) -> Result<(glow::VertexArray, glow::Buffer), String> {

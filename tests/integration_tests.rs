@@ -185,6 +185,68 @@ f 4 1 5
 }
 
 #[test]
+fn test_uv_textured_obj_model_voxelization() {
+    use the_forge::assets::model_importer::import_3d_model_file;
+
+    let dir = std::env::temp_dir().join(format!("the_forge_uv_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Create a 2-color skin texture: top half bright blue, bottom half bright red
+    let mut img = image::RgbaImage::new(8, 8);
+    for y in 0..8 {
+        for x in 0..8 {
+            let px = if y < 4 {
+                image::Rgba([30, 120, 220, 255])
+            } else {
+                image::Rgba([210, 30, 30, 255])
+            };
+            img.put_pixel(x, y, px);
+        }
+    }
+    img.save(dir.join("skin.png")).unwrap();
+
+    std::fs::write(
+        dir.join("statue.mtl"),
+        "newmtl SkinMat\nKd 1.0 1.0 1.0\nmap_Kd skin.png\n",
+    )
+    .unwrap();
+
+    let obj = r#"
+mtllib statue.mtl
+usemtl SkinMat
+v 0.0 0.0 0.0
+v 2.0 0.0 0.0
+v 2.0 4.0 0.0
+v 0.0 4.0 0.0
+vt 0.0 0.0
+vt 1.0 0.0
+vt 1.0 1.0
+vt 0.0 1.0
+f 1/1 2/2 3/3 4/4
+"#;
+    let obj_path = dir.join("statue.obj");
+    std::fs::write(&obj_path, obj).unwrap();
+
+    let model = import_3d_model_file(
+        &obj_path,
+        VoxelizerOptions {
+            target_size: 16,
+            palette_filter: VoxelPaletteFilter::ConcreteAndWool,
+            solid_fill: false,
+        },
+    )
+    .expect("import textured OBJ");
+
+    let has_blue = model.voxels.iter().any(|v| v.block_id.contains("blue"));
+    let has_red = model.voxels.iter().any(|v| v.block_id.contains("red"));
+    assert!(has_blue, "Expected top UV region to sample blue blocks");
+    assert!(has_red, "Expected bottom UV region to sample red blocks");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn test_playable_anvil_world_export_and_binary_validation() {
     let tmp = std::env::temp_dir().join(format!(
         "the_forge_test_anvil_{}",

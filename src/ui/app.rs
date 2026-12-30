@@ -9,7 +9,7 @@ use crate::ui::export_dialog::{draw_export_dialog, ExportDialogState};
 use crate::ui::inspector::{draw_inspector_panel, InspectorState, InspectorTab};
 use crate::viewport::camera::OrbitCamera;
 use crate::viewport::renderer::{
-    push_transform_gizmo, push_wireframe_box, RenderFrameParams, TerrainGlRenderer,
+    push_transform_gizmo, push_wireframe_box, GizmoMode, RenderFrameParams, TerrainGlRenderer,
 };
 use crate::viewport::textures::MinecraftTextureAtlas;
 use crate::world::biomes::{biome_by_index, builtin_biomes, BiomePrecipitation};
@@ -25,6 +25,20 @@ use egui::{Color32, RichText, Sense};
 use glam::Vec3;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+
+#[derive(Debug, Clone)]
+struct ActiveTransform {
+    uid: u64,
+    mode: GizmoMode,
+    axis_lock: Option<usize>,
+    /// True when activated via G/R/S hotkey (click or Enter confirms, Esc/RMB cancels);
+    /// False when dragging a 3D gizmo arrow directly (releasing LMB confirms).
+    modal: bool,
+    orig_pos: [f32; 3],
+    orig_rot: [f32; 3],
+    orig_scale: [f32; 3],
+    start_mouse: [f32; 2],
+}
 
 struct NewWorldDialogState {
     open: bool,
@@ -65,6 +79,10 @@ pub struct TheForgeApp {
     renderer: Arc<Mutex<Option<TerrainGlRenderer>>>,
     hover_hit: Option<Vec3>,
     edit_hover: Option<([i32; 3], [i32; 3], [i32; 3], String)>,
+    gizmo_mode: GizmoMode,
+    hovered_gizmo_axis: Option<usize>,
+    active_transform: Option<ActiveTransform>,
+    last_local_mouse: [f32; 2],
     stroke_active: bool,
     start_time: Instant,
     last_frame: Instant,
@@ -132,6 +150,10 @@ impl TheForgeApp {
             renderer: Arc::new(Mutex::new(gl_renderer)),
             hover_hit: None,
             edit_hover: None,
+            gizmo_mode: GizmoMode::Move,
+            hovered_gizmo_axis: None,
+            active_transform: None,
+            last_local_mouse: [0.0, 0.0],
             stroke_active: false,
             start_time: Instant::now(),
             last_frame: Instant::now(),
@@ -247,23 +269,216 @@ impl TheForgeApp {
         (b.sky_color, b.fog_color, b.fog_density, precip)
     }
 
+    fn selected_gizmo_frame(&self) -> Option<(Vec3, f32)> {
+        let sobj = self.world.selected_scene_object()?;
+        if !sobj.visible {
+            return None;
+        }
+        let (bmin, bmax) = sobj.world_bounds(&self.world.objects);
+        let center = (bmin + bmax) * 0.5;
+        let span = (bmax - bmin).length().clamp(10.0, 32.0) * 0.50;
+        Some((center, span))
+    }
+
+    fn pick_gizmo_axis(&self, local_mouse: [f32; 2], rect_w: f32, rect_h: f32) -> Option<usize> {
+        let (center, span) = self.selected_gizmo_frame()?;
+        let o2d = self.camera.project_to_screen(center, rect_w, rect_h)?;
+        let axes = [Vec3::X, Vec3::Y, Vec3::Z];
+        let mut best: Option<(f32, usize)> = None;
+
+        for (i, &dir) in axes.iter().enumerate() {
+            if let Some(t2d) = self.camera.project_to_screen(center + dir * span, rect_w, rect_h) {
+                let d = point_to_seg_dist(local_mouse, o2d, t2d);
+                if d < 14.0 && best.is_none_or(|(bd, _)| d < bd) {
+                    best = Some((d, i));
+                }
+            }
+            if self.gizmo_mode == GizmoMode::Rotate {
+                let (u_vec, v_vec) = match i {
+                    0 => (Vec3::Y, Vec3::Z),
+                    1 => (Vec3::X, Vec3::Z),
+                    _ => (Vec3::X, Vec3::Y),
+                };
+                let segs = 24usize;
+                let r = span * 0.92;
+                for s in 0..segs {
+                    let a0 = (s as f32 / segs as f32) * std::f32::consts::TAU;
+                    let a1 = ((s + 1) as f32 / segs as f32) * std::f32::consts::TAU;
+                    if let (Some(p0), Some(p1)) = (
+                        self.camera.project_to_screen(
+                            center + (u_vec * a0.cos() + v_vec * a0.sin()) * r,
+                            rect_w,
+                            rect_h,
+                        ),
+                        self.camera.project_to_screen(
+                            center + (u_vec * a1.cos() + v_vec * a1.sin()) * r,
+                            rect_w,
+                            rect_h,
+                        ),
+                    ) {
+                        let d = point_to_seg_dist(local_mouse, p0, p1);
+                        if d < 11.0 && best.is_none_or(|(bd, _)| d < bd) {
+                            best = Some((d, i));
+                        }
+                    }
+                }
+            }
+        }
+        best.map(|(_, idx)| idx)
+    }
+
+    fn start_object_transform(
+        &mut self,
+        mode: GizmoMode,
+        axis_lock: Option<usize>,
+        modal: bool,
+        start_mouse: [f32; 2],
+    ) {
+        let Some(sobj) = self.world.selected_scene_object().cloned() else {
+            return;
+        };
+        self.world.push_undo_snapshot();
+        self.gizmo_mode = mode;
+        self.active_transform = Some(ActiveTransform {
+            uid: sobj.uid,
+            mode,
+            axis_lock,
+            modal,
+            orig_pos: sobj.position,
+            orig_rot: sobj.rotation_deg,
+            orig_scale: sobj.scale,
+            start_mouse,
+        });
+    }
+
+    fn cancel_active_transform(&mut self) {
+        if let Some(tr) = self.active_transform.take() {
+            if let Some(sobj) = self.world.scene_objects.iter_mut().find(|o| o.uid == tr.uid) {
+                sobj.position = tr.orig_pos;
+                sobj.rotation_deg = tr.orig_rot;
+                sobj.scale = tr.orig_scale;
+                self.world.objects_revision += 1;
+            }
+            self.status_toast = "Cancelled transform".into();
+        }
+    }
+
+    fn apply_active_transform(
+        &mut self,
+        local_mouse: [f32; 2],
+        rect_w: f32,
+        rect_h: f32,
+        fine_precision: bool,
+    ) {
+        let Some(tr) = self.active_transform.clone() else {
+            return;
+        };
+        let dx = local_mouse[0] - tr.start_mouse[0];
+        let dy = local_mouse[1] - tr.start_mouse[1];
+        let prec = if fine_precision { 0.25 } else { 1.0 };
+
+        // Precompute screen-space axis projection if locked
+        let axis_move_amount = if tr.mode == GizmoMode::Move {
+            if let Some(axis_idx) = tr.axis_lock {
+                let origin = Vec3::from_array(tr.orig_pos);
+                let dir = match axis_idx {
+                    0 => Vec3::X,
+                    1 => Vec3::Y,
+                    _ => Vec3::Z,
+                };
+                if let (Some(p0), Some(p1)) = (
+                    self.camera.project_to_screen(origin, rect_w, rect_h),
+                    self.camera.project_to_screen(origin + dir * 10.0, rect_w, rect_h),
+                ) {
+                    let sdx = p1[0] - p0[0];
+                    let sdy = p1[1] - p0[1];
+                    let len_sq = (sdx * sdx + sdy * sdy).max(4.0);
+                    // Exact world blocks moved along axis matching mouse motion!
+                    ((dx * sdx + dy * sdy) / len_sq) * 10.0 * prec
+                } else {
+                    dx * 0.15 * prec
+                }
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+
+        let cam_forward = (self.camera.target - self.camera.eye()).normalize_or_zero();
+        let flat_fwd = Vec3::new(cam_forward.x, 0.0, cam_forward.z).normalize_or_zero();
+        let flat_right = flat_fwd.cross(Vec3::Y).normalize_or_zero();
+        let move_scale = (self.camera.distance * 0.0022).clamp(0.06, 0.65) * prec;
+
+        if let Some(sobj) = self.world.scene_objects.iter_mut().find(|o| o.uid == tr.uid) {
+            match tr.mode {
+                GizmoMode::Move => {
+                    let mut pos = tr.orig_pos;
+                    if let Some(axis_idx) = tr.axis_lock {
+                        pos[axis_idx] = (tr.orig_pos[axis_idx] + axis_move_amount).round();
+                    } else {
+                        let world_delta = flat_right * (dx * move_scale) + flat_fwd * (-dy * move_scale);
+                        pos[0] = (tr.orig_pos[0] + world_delta.x).round();
+                        pos[2] = (tr.orig_pos[2] + world_delta.z).round();
+                    }
+                    sobj.position = pos;
+                }
+                GizmoMode::Rotate => {
+                    let mut rot = tr.orig_rot;
+                    let deg_delta = dx * 0.55 * prec;
+                    let target_axis = tr.axis_lock.unwrap_or(1); // Default free Rotate spins Yaw (Y)!
+                    let raw = tr.orig_rot[target_axis] + deg_delta;
+                    rot[target_axis] = ((raw + 180.0).rem_euclid(360.0)) - 180.0;
+                    sobj.rotation_deg = rot;
+                }
+                GizmoMode::Scale => {
+                    let mut sc = tr.orig_scale;
+                    let factor = (1.0 + (dx - dy) * 0.006 * prec).clamp(0.15, 6.0);
+                    if let Some(axis_idx) = tr.axis_lock {
+                        sc[axis_idx] = (tr.orig_scale[axis_idx] * factor).clamp(0.15, 6.0);
+                    } else {
+                        sc[0] = (tr.orig_scale[0] * factor).clamp(0.15, 6.0);
+                        sc[1] = (tr.orig_scale[1] * factor).clamp(0.15, 6.0);
+                        sc[2] = (tr.orig_scale[2] * factor).clamp(0.15, 6.0);
+                    }
+                    sobj.scale = sc;
+                }
+            }
+            self.world.objects_revision += 1;
+        }
+    }
+
     fn build_overlay_lines(&self) -> Vec<([f32; 3], [f32; 3], [f32; 3])> {
         let mut lines = Vec::new();
 
-        // 1. Blender-style Orange Selection Bounding Box & RGB Transform Gizmo around active SceneObject
+        // 1. Blender/Axiom-style Orange Selection Box & Interactive RGB Transform Gizmo
         if let Some(sobj) = self.world.selected_scene_object() {
             if sobj.visible {
                 let (bmin, bmax) = sobj.world_bounds(&self.world.objects);
                 let outline_col = if self.brush.mode == EditorMode::EditMode {
-                    [0.35, 0.92, 1.0] // Cyan outline in Edit Mode
+                    [0.35, 0.92, 1.0]
                 } else {
-                    [1.0, 0.56, 0.14] // Classic Blender active orange in Object Mode!
+                    [1.0, 0.56, 0.14]
                 };
                 push_wireframe_box(&mut lines, bmin - Vec3::splat(0.08), bmax + Vec3::splat(0.08), outline_col);
                 if self.brush.mode == EditorMode::ObjectMode {
                     let center = (bmin + bmax) * 0.5;
-                    let span = (bmax - bmin).length().clamp(8.0, 28.0) * 0.45;
-                    push_transform_gizmo(&mut lines, center, span);
+                    let span = (bmax - bmin).length().clamp(10.0, 32.0) * 0.50;
+                    let hi_axis = self
+                        .active_transform
+                        .as_ref()
+                        .and_then(|t| t.axis_lock)
+                        .or(self.hovered_gizmo_axis);
+                    let show_rail = self
+                        .active_transform
+                        .as_ref()
+                        .is_some_and(|t| t.axis_lock.is_some());
+                    let mode = self
+                        .active_transform
+                        .as_ref()
+                        .map(|t| t.mode)
+                        .unwrap_or(self.gizmo_mode);
+                    push_transform_gizmo(&mut lines, center, span, mode, hi_axis, show_rail);
                 }
             }
         }
@@ -441,13 +656,21 @@ impl eframe::App for TheForgeApp {
             ctx.request_repaint();
         }
 
-        // Blender-style keyboard shortcuts (when not typing in a text box)
+        // Blender / Axiom-style keyboard shortcuts (when not typing in a text box)
         if !ctx.wants_keyboard_input() {
+            let mut start_modal: Option<GizmoMode> = None;
+            let mut dup_and_grab = false;
+            let mut confirm_tr = false;
+            let mut cancel_tr = false;
+            let mut toggle_axis: Option<usize> = None;
+
             ctx.input(|i| {
                 if i.modifiers.ctrl && i.key_pressed(egui::Key::Z) && self.world.undo() {
+                    self.active_transform = None;
                     self.status_toast = "Undo".into();
                 }
                 if i.modifiers.ctrl && i.key_pressed(egui::Key::Y) && self.world.redo() {
+                    self.active_transform = None;
                     self.status_toast = "Redo".into();
                 }
                 if i.key_pressed(egui::Key::OpenBracket) {
@@ -456,8 +679,41 @@ impl eframe::App for TheForgeApp {
                 if i.key_pressed(egui::Key::CloseBracket) {
                     self.brush.radius = (self.brush.radius + 3.0).min(120.0);
                 }
+
+                // Active modal transform shortcuts: X/Y/Z lock axis, Enter confirms, Esc cancels
+                if self.active_transform.is_some() {
+                    if i.key_pressed(egui::Key::X) {
+                        toggle_axis = Some(0);
+                    }
+                    if i.key_pressed(egui::Key::Y) {
+                        toggle_axis = Some(1);
+                    }
+                    if i.key_pressed(egui::Key::Z) {
+                        toggle_axis = Some(2);
+                    }
+                    if i.key_pressed(egui::Key::Enter) {
+                        confirm_tr = true;
+                    }
+                    if i.key_pressed(egui::Key::Escape) {
+                        cancel_tr = true;
+                    }
+                } else if self.brush.mode == EditorMode::ObjectMode
+                    && self.world.selected_scene_uid.is_some()
+                {
+                    if i.key_pressed(egui::Key::G) {
+                        start_modal = Some(GizmoMode::Move);
+                    } else if i.key_pressed(egui::Key::R) {
+                        start_modal = Some(GizmoMode::Rotate);
+                    } else if i.key_pressed(egui::Key::S) {
+                        start_modal = Some(GizmoMode::Scale);
+                    } else if i.modifiers.shift && i.key_pressed(egui::Key::D) {
+                        dup_and_grab = true;
+                    }
+                }
+
                 // Tab toggles Blender Object Mode <-> Voxel Edit Mode on the selected 3D model!
                 if i.key_pressed(egui::Key::Tab) {
+                    self.active_transform = None;
                     if self.brush.mode == EditorMode::EditMode {
                         self.brush.mode = EditorMode::ObjectMode;
                         self.status_toast = "Switched to Object & World Mode".into();
@@ -472,6 +728,7 @@ impl eframe::App for TheForgeApp {
                 }
                 // Delete removes selected 3D model in Object Mode
                 if i.key_pressed(egui::Key::Delete) && self.brush.mode == EditorMode::ObjectMode {
+                    self.active_transform = None;
                     if let Some(uid) = self.world.selected_scene_uid {
                         self.world.push_undo_snapshot();
                         self.world.scene_objects.retain(|o| o.uid != uid);
@@ -481,6 +738,43 @@ impl eframe::App for TheForgeApp {
                     }
                 }
             });
+
+            if let Some(ax) = toggle_axis {
+                if let Some(ref mut tr) = self.active_transform {
+                    tr.axis_lock = if tr.axis_lock == Some(ax) { None } else { Some(ax) };
+                }
+            }
+            if confirm_tr {
+                self.active_transform = None;
+                self.status_toast = "Applied 3D transform".into();
+            }
+            if cancel_tr {
+                self.cancel_active_transform();
+            }
+            if let Some(mode) = start_modal {
+                let m = self.last_local_mouse;
+                self.start_object_transform(mode, None, true, m);
+                self.status_toast = format!(
+                    "{} active — move mouse, press X/Y/Z to lock axis, LMB/Enter to confirm, Esc to cancel.",
+                    mode.label()
+                );
+            }
+            if dup_and_grab {
+                if let Some(orig) = self.world.selected_scene_object().cloned() {
+                    self.world.push_undo_snapshot();
+                    let new_uid = self.world.next_scene_uid;
+                    self.world.next_scene_uid += 1;
+                    let mut copy = orig;
+                    copy.uid = new_uid;
+                    copy.name = format!("{} Copy", copy.name);
+                    self.world.scene_objects.push(copy);
+                    self.world.selected_scene_uid = Some(new_uid);
+                    self.world.objects_revision += 1;
+                    let m = self.last_local_mouse;
+                    self.start_object_transform(GizmoMode::Move, None, true, m);
+                    self.status_toast = "Duplicated object — move mouse to position, LMB/Enter to place.".into();
+                }
+            }
         }
 
         // 1. Clean Top Studio Header Bar
@@ -548,7 +842,18 @@ impl eframe::App for TheForgeApp {
                     )
                     .clicked()
                 {
+                    self.active_transform = None;
                     self.brush.mode = EditorMode::EditMode;
+                }
+
+                // Axiom / Blender 3D Gizmo Mode buttons when a 3D model is selected!
+                if is_obj && can_edit {
+                    ui.separator();
+                    for gm in [GizmoMode::Move, GizmoMode::Rotate, GizmoMode::Scale] {
+                        if ui.selectable_label(self.gizmo_mode == gm, gm.label()).clicked() {
+                            self.gizmo_mode = gm;
+                        }
+                    }
                 }
 
                 ui.separator();
@@ -867,7 +1172,15 @@ impl eframe::App for TheForgeApp {
                     }
                 }
 
-                // Compute cursor ray
+                // Track local viewport mouse coords & compute cursor ray
+                let local_mouse = response
+                    .hover_pos()
+                    .or_else(|| ctx.input(|i| i.pointer.interact_pos()))
+                    .map(|p| [p.x - rect.left(), p.y - rect.top()]);
+                if let Some(lm) = local_mouse {
+                    self.last_local_mouse = lm;
+                }
+
                 let cursor_ray = response.hover_pos().map(|pos| {
                     let nx = (pos.x - rect.left()) / rect.width().max(1.0);
                     let ny = (pos.y - rect.top()) / rect.height().max(1.0);
@@ -876,9 +1189,50 @@ impl eframe::App for TheForgeApp {
 
                 self.hover_hit = cursor_ray.and_then(|(o, d)| self.world.raycast(o, d));
 
+                // Hover detection for interactive 3D RGB Gizmo axes/rings in Object Mode
+                self.hovered_gizmo_axis = if self.brush.mode == EditorMode::ObjectMode
+                    && self.active_transform.is_none()
+                    && self.world.selected_scene_uid.is_some()
+                {
+                    local_mouse.and_then(|lm| self.pick_gizmo_axis(lm, rect.width(), rect.height()))
+                } else {
+                    None
+                };
+
+                // Handle ongoing interactive gizmo drag OR G/R/S modal transform first!
+                let mut transform_consumed_input = false;
+                if let Some(active_tr) = self.active_transform.clone() {
+                    transform_consumed_input = true;
+                    if let Some(lm) = local_mouse {
+                        self.apply_active_transform(lm, rect.width(), rect.height(), shift_down);
+                        ctx.request_repaint();
+                    }
+                    if active_tr.modal {
+                        if response.clicked_by(egui::PointerButton::Primary) {
+                            self.active_transform = None;
+                            self.status_toast = "Confirmed 3D transform".into();
+                        } else if response.clicked_by(egui::PointerButton::Secondary) {
+                            self.cancel_active_transform();
+                        }
+                    } else if !ctx.input(|i| i.pointer.primary_down()) {
+                        self.active_transform = None;
+                        self.status_toast = "Finished gizmo transform".into();
+                    }
+                } else if !alt_down
+                    && self.brush.mode == EditorMode::ObjectMode
+                    && response.drag_started_by(egui::PointerButton::Primary)
+                {
+                    if let (Some(axis_idx), Some(lm)) = (self.hovered_gizmo_axis, local_mouse) {
+                        self.start_object_transform(self.gizmo_mode, Some(axis_idx), false, lm);
+                        transform_consumed_input = true;
+                    }
+                }
+
                 // Edit Mode voxel picking vs Object/World Mode interactions
                 self.edit_hover = None;
-                if self.brush.mode == EditorMode::EditMode {
+                if transform_consumed_input {
+                    // Already handled by interactive gizmo or G/R/S modal transform
+                } else if self.brush.mode == EditorMode::EditMode {
                     if let (Some((orig, dir)), Some(sobj)) =
                         (cursor_ray, self.world.selected_scene_object())
                     {
@@ -981,14 +1335,14 @@ impl eframe::App for TheForgeApp {
                                 self.world.selected_scene_uid = Some(picked_uid);
                                 self.inspector.tab = InspectorTab::SceneObject;
                                 self.status_toast = format!(
-                                    "Selected Scene Object #{picked_uid} — transform in Inspector or press Tab for Edit Mode."
+                                    "Selected Scene Object #{picked_uid} — drag 3D gizmo, press G/R/S (+ X/Y/Z), or Tab for Edit Mode."
                                 );
                             } else if let Some(hit) = self.hover_hit {
                                 let asset_id = self.brush.selected_object_id.clone();
                                 if let Some(uid) = self.world.spawn_scene_object(&asset_id, hit) {
                                     self.inspector.tab = InspectorTab::SceneObject;
                                     self.status_toast = format!(
-                                        "Placed Scene Object #{uid} — scale/rotate in Inspector or press Tab to edit voxels."
+                                        "Placed Scene Object #{uid} — drag 3D gizmo, press G/R/S (+ X/Y/Z), or Tab to edit voxels."
                                     );
                                 }
                             }
@@ -1037,6 +1391,8 @@ impl eframe::App for TheForgeApp {
 
                 let (sky_color, fog_color, fog_density, precipitation) = self.current_atmosphere();
                 let show_brush_ring = self.brush.mode == EditorMode::ObjectMode
+                    && self.active_transform.is_none()
+                    && self.hovered_gizmo_axis.is_none()
                     && !matches!(self.brush.tool, ToolKind::PathBridge | ToolKind::ModelPlace);
 
                 let brush_color = if shift_down {
@@ -1078,14 +1434,26 @@ impl eframe::App for TheForgeApp {
 
                 // Subtle top-left viewport HUD badge
                 let hud_pos = rect.left_top() + egui::vec2(12.0, 10.0);
-                let hud_text = if self.brush.mode == EditorMode::EditMode {
+                let hud_text = if let Some(ref tr) = self.active_transform {
+                    let axis_name = match tr.axis_lock {
+                        Some(0) => "X Axis",
+                        Some(1) => "Y Axis",
+                        Some(2) => "Z Axis",
+                        _ => "Free",
+                    };
+                    format!(
+                        "{} [{}]  •  X/Y/Z: Lock Axis  •  Shift: Fine Precision  •  LMB/Enter: Confirm  •  Esc/RMB: Cancel",
+                        tr.mode.label().to_uppercase(),
+                        axis_name
+                    )
+                } else if self.brush.mode == EditorMode::EditMode {
                     format!(
                         "EDIT MODE  •  {}  •  LMB: Apply  •  Shift+LMB: Delete  •  Alt+LMB: Eyedropper  •  Tab: Exit",
                         self.brush.edit_tool.label()
                     )
                 } else {
                     format!(
-                        "{}  •  {}  •  [ / ] Size  •  RMB Orbit  •  Tab: Edit Selected Model",
+                        "{}  •  {}  •  G/R/S: Transform  •  Tab: Edit Selected Model  •  RMB: Orbit",
                         self.brush.tool.label(),
                         self.world.overlay.label()
                     )
@@ -1331,4 +1699,21 @@ fn draw_block_picker(ui: &mut egui::Ui, selected_block: &mut String) {
             }
         });
     }
+}
+
+/// Euclidean distance in pixels from point `p` to 2D line segment `a..b`.
+fn point_to_seg_dist(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
+    let abx = b[0] - a[0];
+    let aby = b[1] - a[1];
+    let apx = p[0] - a[0];
+    let apy = p[1] - a[1];
+    let len_sq = abx * abx + aby * aby;
+    let t = if len_sq > 1e-4 {
+        ((apx * abx + apy * aby) / len_sq).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let cx = a[0] + abx * t;
+    let cy = a[1] + aby * t;
+    ((p[0] - cx).powi(2) + (p[1] - cy).powi(2)).sqrt()
 }
