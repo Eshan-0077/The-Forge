@@ -1,5 +1,6 @@
 use crate::assets::brushes::BrushAlpha;
 use crate::assets::dem::{fetch_real_world_dem, geocode_place};
+use crate::assets::model_importer::{import_3d_model_bytes, VoxelizerOptions};
 use crate::export::schem::{parse_bo2_text, parse_schematic_bytes};
 use crate::world::material_rules::MaterialPalettePreset;
 use crate::world::objects::VoxelObject;
@@ -11,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use zip::ZipArchive;
 
-/// Target action when importing a heightmap or brush in 1 click.
+/// Target action when importing a heightmap or brush.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum HeightmapTarget {
     ApplyToTerrain { min_y: f32, max_y: f32 },
@@ -28,7 +29,7 @@ pub struct GitHubAssetRepo {
     pub default_branch: String,
 }
 
-/// Discovered downloadable file inside a GitHub repo (`.schem`, `.bo2`, `.png`, `.json`).
+/// Discovered downloadable file inside a GitHub repo (`.schem`, `.bo2`, `.obj`, `.glb`, `.png`, `.json`).
 #[derive(Debug, Clone)]
 pub struct RemoteAssetFile {
     pub name: String,
@@ -41,6 +42,7 @@ pub struct RemoteAssetFile {
 pub enum RemoteAssetKind {
     Schematic,
     Bo2,
+    Model3D,
     HeightmapOrBrush,
     PaletteJson,
     ZipPack,
@@ -51,6 +53,7 @@ impl RemoteAssetKind {
         match self {
             Self::Schematic => ".schem / .schematic",
             Self::Bo2 => ".bo2 Object",
+            Self::Model3D => "3D Model (.obj/.glb/.stl)",
             Self::HeightmapOrBrush => "Heightmap / Brush",
             Self::PaletteJson => "Palette JSON",
             Self::ZipPack => "Asset Pack .zip",
@@ -87,7 +90,7 @@ pub enum WebAssetEvent {
     Error(String),
 }
 
-/// Background 1-click Web Asset Manager with local disk caching.
+/// Background Web Asset Manager with local disk caching.
 pub struct WebAssetHub {
     tx: Sender<WebAssetEvent>,
     rx: Receiver<WebAssetEvent>,
@@ -112,7 +115,7 @@ impl WebAssetHub {
             tx,
             rx,
             busy_count: 0,
-            last_status: "Ready — 1-click import real-world DEMs, schematics, brushes & palettes.".into(),
+            last_status: "Ready — import 3D models (.obj/.glb/.stl), schematics (.schem/.bo2), DEM heightmaps, and palettes.".into(),
             place_results: Vec::new(),
             github_repos: Vec::new(),
             inspected_repo: None,
@@ -374,6 +377,18 @@ fn dispatch_imported_bytes(
                 let _ = tx.send(WebAssetEvent::Error(e));
             }
         }
+    } else if lower.ends_with(".obj") || lower.ends_with(".glb") || lower.ends_with(".stl") {
+        match import_3d_model_bytes(bytes, filename, source, VoxelizerOptions::default()) {
+            Ok(obj) => {
+                let _ = tx.send(WebAssetEvent::ObjectsReady {
+                    objects: vec![obj],
+                    source_label: filename.to_string(),
+                });
+            }
+            Err(e) => {
+                let _ = tx.send(WebAssetEvent::Error(e));
+            }
+        }
     } else if lower.ends_with(".json") {
         match serde_json::from_slice::<MaterialPalettePreset>(bytes) {
             Ok(palette) => {
@@ -590,6 +605,8 @@ fn list_github_repo_assets(
             Some(RemoteAssetKind::Schematic)
         } else if lower.ends_with(".bo2") {
             Some(RemoteAssetKind::Bo2)
+        } else if lower.ends_with(".obj") || lower.ends_with(".glb") || lower.ends_with(".stl") {
+            Some(RemoteAssetKind::Model3D)
         } else if (lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".webp"))
             && (lower.contains("brush")
                 || lower.contains("height")

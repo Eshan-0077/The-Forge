@@ -74,9 +74,7 @@ pub fn export_sponge_schem(
             let wx = start_x + dx;
             let wz = start_z + dz;
             let surf_y = world.height_at(wx, wz).round() as i32;
-            let wat_y = world.water_levels[wz * world.width + wx]
-                .max(world.sea_level)
-                .round() as i32;
+            let wat_y = world.effective_water_level(wx, wz).round() as i32;
             let resolved = world.resolve_column(wx, wz);
 
             let surf_pid = intern(&resolved.surface_block);
@@ -102,12 +100,28 @@ pub fn export_sponge_schem(
         }
     }
 
-    // Stamp placed voxel objects inside schematic bounds
+    // Stamp 3D voxel edits (paths, retaining walls, bridges)
+    for (&(wx, wy, wz), bid) in &world.voxel_edits {
+        if wx >= start_x as i32
+            && wx < (start_x + w) as i32
+            && wz >= start_z as i32
+            && wz < (start_z + l) as i32
+            && wy >= min_y
+            && wy <= max_y
+        {
+            let lx = (wx - start_x as i32) as usize;
+            let ly = (wy - min_y) as usize;
+            let lz = (wz - start_z as i32) as usize;
+            grid[(ly * l + lz) * w + lx] = intern(bid);
+        }
+    }
+
+    // Stamp placed voxel objects & Blender SceneObjects inside schematic bounds
     for inst in &world.placed_objects {
         if let Some(obj) = world.objects.get(&inst.object_id) {
             let base_x = inst.x.round() as i32;
             let base_z = inst.z.round() as i32;
-            let base_y = world.sample_height_bilinear(inst.x, inst.z).round() as i32 + inst.y_offset;
+            let base_y = world.sample_height_bilinear(inst.x, inst.z).round() as i32 + inst.y_offset + 1;
             for cell in &obj.voxels {
                 let (rx, rz) = inst.rotate_xz(cell.x, cell.z);
                 let wx = base_x + rx;
@@ -125,6 +139,26 @@ pub fn export_sponge_schem(
                     let lz = (wz - start_z as i32) as usize;
                     grid[(ly * l + lz) * w + lx] = intern(&cell.block_id);
                 }
+            }
+        }
+    }
+
+    for sobj in &world.scene_objects {
+        if !sobj.visible {
+            continue;
+        }
+        for (wx, wy, wz, bid) in sobj.resolve_world_voxels(&world.objects) {
+            if wx >= start_x as i32
+                && wx < (start_x + w) as i32
+                && wz >= start_z as i32
+                && wz < (start_z + l) as i32
+                && wy >= min_y
+                && wy <= max_y
+            {
+                let lx = (wx - start_x as i32) as usize;
+                let ly = (wy - min_y) as usize;
+                let lz = (wz - start_z as i32) as usize;
+                grid[(ly * l + lz) * w + lx] = intern(&bid);
             }
         }
     }

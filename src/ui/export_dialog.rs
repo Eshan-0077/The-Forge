@@ -37,18 +37,19 @@ pub fn draw_export_dialog(
     }
 
     let mut is_open = state.open;
-    egui::Window::new("Export Playable Minecraft Java World")
+    egui::Window::new("Export Minecraft Java World")
         .open(&mut is_open)
         .default_width(480.0)
         .resizable(false)
         .show(ctx, |ui| {
             ui.label(
                 RichText::new(format!(
-                    "Terrain: {}×{} blocks ({} chunks) • {} placed 3D objects",
+                    "Terrain: {}×{} blocks ({} chunks) • {} 3D scene objects • {} path/bridge voxels",
                     world.width,
                     world.depth,
                     ((world.width + 15) / 16) * ((world.depth + 15) / 16),
-                    world.placed_objects.len()
+                    world.scene_objects.len(),
+                    world.voxel_edits.len()
                 ))
                 .small()
                 .weak(),
@@ -75,13 +76,13 @@ pub fn draw_export_dialog(
             });
 
             ui.add_space(8.0);
-            ui.label(RichText::new("Playable Anvil World Export (.mca + level.dat)").strong());
+            ui.label(RichText::new("Playable Anvil World (.mca + level.dat)").strong());
 
             if let Some(saves_dir) = detect_minecraft_saves_dir() {
                 if ui
                     .button(
                         RichText::new(format!(
-                            "1-Click Export to .minecraft/saves/{}",
+                            "Export Directly to .minecraft/saves/{}",
                             state.opts.world_name
                         ))
                         .color(Color32::from_rgb(130, 235, 165))
@@ -95,7 +96,7 @@ pub fn draw_export_dialog(
                     match export_anvil_world(world, &target, &opts) {
                         Ok(rep) => {
                             *status_toast = format!(
-                                "Exported playable world ({} chunks) in {} ms!",
+                                "Exported playable world ({} chunks) in {} ms",
                                 rep.chunks_written, rep.elapsed_ms
                             );
                             state.last_error = None;
@@ -106,7 +107,7 @@ pub fn draw_export_dialog(
                 }
             } else {
                 ui.label(
-                    RichText::new("Tip: On Windows, %APPDATA%\\.minecraft\\saves is auto-detected for 1-click export.")
+                    RichText::new("Tip: On Windows, %APPDATA%\\.minecraft\\saves is detected automatically.")
                         .small()
                         .weak(),
                 );
@@ -209,7 +210,7 @@ pub fn draw_export_dialog(
                     .show(ui, |ui| {
                         ui.label(
                             RichText::new(format!(
-                                "Success! Wrote {} chunks across {} .mca region(s) + {} object voxels in {} ms.",
+                                "Exported {} chunks ({} .mca region) + {} custom voxels in {} ms.",
                                 rep.chunks_written,
                                 rep.regions_written,
                                 rep.placed_voxels,
