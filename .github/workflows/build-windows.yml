@@ -1,0 +1,38 @@
+name: Build TerraForge Windows Binary
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Tests
+        run: cargo test
+
+      - name: Build Windows Release Binary
+        run: cargo build --release
+
+      - name: Package Windows ZIP
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/TerraForge-Windows-x64 | Out-Null
+          Copy-Item target/release/terraforge.exe dist/TerraForge-Windows-x64/TerraForge.exe
+          Copy-Item README.md dist/TerraForge-Windows-x64/README.md
+          Compress-Archive -Path dist/TerraForge-Windows-x64/* -DestinationPath dist/TerraForge-Windows-x64.zip
+
+      - name: Upload Windows Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TerraForge-Windows-x64
+          path: dist/TerraForge-Windows-x64.zip

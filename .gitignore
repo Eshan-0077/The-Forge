@@ -1,0 +1,8 @@
+/target/
+/dist/
+*.tforge
+*.mca
+*.schem
+*.zip
+.DS_Store
+Thumbs.db

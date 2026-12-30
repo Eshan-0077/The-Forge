@@ -1,0 +1,41 @@
+[package]
+name = "terraforge"
+version = "0.1.0"
+edition = "2021"
+description = "Next-gen 3D Minecraft terrain sculptor with rule-based auto-texturing, 1-click web asset sourcing, and multithreaded Anvil (.mca) & Sponge Schematic (.schem) export"
+license = "MIT"
+
+[dependencies]
+# Native GUI + OpenGL 3D viewport
+eframe = { version = "0.29", default-features = true, features = ["glow", "persistence"] }
+egui = "0.29"
+
+# Math & Parallelism
+glam = { version = "0.29", features = ["serde"] }
+rayon = "1.10"
+noise = "0.9"
+rand = "0.8"
+rand_chacha = "0.3"
+
+# Serialization, Compression & Formats
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+flate2 = "1.0"
+byteorder = "1.5"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+
+# 1-Click Web Asset Sourcing (pure Rust TLS, Windows-friendly)
+ureq = { version = "2.10", default-features = false, features = ["tls", "json"] }
+
+# Native file dialogs & OS directories
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "common-controls-v6", "tokio"] }
+directories = "5.0"
+log = "0.4"
+env_logger = "0.11"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
