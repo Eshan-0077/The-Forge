@@ -66,45 +66,86 @@ impl MinecraftTextureAtlas {
         }
     }
 
+    /// Restore the crisp built-in 16×16 procedural Minecraft pixel-art atlas.
+    pub fn reset_to_builtin(&mut self) {
+        self.rgba.fill(255);
+        self.build_builtin_tiles();
+        self.source_label = "Built-in 16x16 Pixel Atlas".to_string();
+        self.revision += 1;
+    }
+
+    /// Load a Minecraft Resource Pack from either a `.zip`/`.jar` archive or an unzipped folder.
+    pub fn load_resource_pack(&mut self, path: &Path) -> Result<usize, String> {
+        if path.is_dir() {
+            self.load_from_directory(path)
+        } else {
+            self.load_from_zip_or_jar(path)
+        }
+    }
+
+    /// Extract a single 16×16 RGBA tile (1024 bytes) by tile name for UI texture previews.
+    pub fn extract_tile_rgba(&self, tile_name: &str) -> Option<Vec<u8>> {
+        let &slot = self.name_to_slot.get(tile_name)?;
+        let tx = (slot as usize) % ATLAS_TILES;
+        let ty = (slot as usize) / ATLAS_TILES;
+        let ox = tx * TILE_SIZE;
+        let oy = ty * TILE_SIZE;
+        let mut out = vec![0u8; TILE_SIZE * TILE_SIZE * 4];
+        for y in 0..TILE_SIZE {
+            let src_start = ((oy + y) * ATLAS_PX + ox) * 4;
+            let dst_start = y * TILE_SIZE * 4;
+            out[dst_start..dst_start + TILE_SIZE * 4]
+                .copy_from_slice(&self.rgba[src_start..src_start + TILE_SIZE * 4]);
+        }
+        Some(out)
+    }
+
+    fn decode_tile_png(bytes: &[u8]) -> Option<Vec<u8>> {
+        let img = image::load_from_memory(bytes).ok()?;
+        // Animated textures (like water_still) are tall strips -> take top square frame
+        let (iw, ih) = (img.width(), img.height());
+        let cropped = if ih > iw {
+            img.crop_imm(0, 0, iw, iw)
+        } else {
+            img
+        };
+        let resized = cropped
+            .resize_exact(TILE_SIZE as u32, TILE_SIZE as u32, FilterType::Nearest)
+            .to_rgba8();
+        Some(resized.into_raw())
+    }
+
     /// Load real `assets/minecraft/textures/block/*.png` from a Minecraft client `.jar` or Resource Pack `.zip`.
+    /// Supports both root-level packs and packs wrapped inside a top-level folder inside the `.zip`.
     pub fn load_from_zip_or_jar(&mut self, path: &Path) -> Result<usize, String> {
         let file = File::open(path).map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
         let mut archive =
             ZipArchive::new(file).map_err(|e| format!("Invalid .jar/.zip archive: {e}"))?;
 
-        let mut loaded = 0usize;
+        let mut decoded: Vec<(u16, Vec<u8>)> = Vec::new();
         for i in 0..archive.len() {
             let mut entry = match archive.by_index(i) {
                 Ok(e) => e,
                 Err(_) => continue,
             };
-            let name = entry.name().to_string();
-            // Match `assets/minecraft/textures/block/<tile>.png`
-            if let Some(rest) = name
-                .strip_prefix("assets/minecraft/textures/block/")
-                .or_else(|| name.strip_prefix("assets/minecraft/textures/blocks/"))
-            {
-                if let Some(stem) = rest.strip_suffix(".png") {
-                    if let Some(&slot) = self.name_to_slot.get(stem) {
-                        let mut bytes = Vec::new();
-                        if entry.read_to_end(&mut bytes).is_ok() {
-                            if let Ok(img) = image::load_from_memory(&bytes) {
-                                // Animated textures (like water_still) are tall strips -> take top square frame
-                                let (iw, ih) = (img.width(), img.height());
-                                let cropped = if ih > iw {
-                                    img.crop_imm(0, 0, iw, iw)
-                                } else {
-                                    img
-                                };
-                                let resized = cropped
-                                    .resize_exact(
-                                        TILE_SIZE as u32,
-                                        TILE_SIZE as u32,
-                                        FilterType::Nearest,
-                                    )
-                                    .to_rgba8();
-                                self.blit_tile(slot, resized.as_raw());
-                                loaded += 1;
+            let normalized = entry.name().replace('\\', "/");
+            let rest = normalized
+                .find("assets/minecraft/textures/block/")
+                .map(|idx| &normalized[idx + "assets/minecraft/textures/block/".len()..])
+                .or_else(|| {
+                    normalized
+                        .find("assets/minecraft/textures/blocks/")
+                        .map(|idx| &normalized[idx + "assets/minecraft/textures/blocks/".len()..])
+                });
+            if let Some(rest) = rest {
+                if !rest.contains('/') {
+                    if let Some(stem) = rest.strip_suffix(".png") {
+                        if let Some(&slot) = self.name_to_slot.get(stem) {
+                            let mut bytes = Vec::new();
+                            if entry.read_to_end(&mut bytes).is_ok() {
+                                if let Some(rgba) = Self::decode_tile_png(&bytes) {
+                                    decoded.push((slot, rgba));
+                                }
                             }
                         }
                     }
@@ -112,15 +153,102 @@ impl MinecraftTextureAtlas {
             }
         }
 
-        if loaded == 0 {
-            return Err("No matching assets/minecraft/textures/block/*.png files found inside archive.".into());
+        if decoded.is_empty() {
+            return Err(
+                "No matching assets/minecraft/textures/block/*.png files found inside archive."
+                    .into(),
+            );
+        }
+
+        // Rebuild defaults first so leftover tiles from any previous pack do not bleed through
+        self.rgba.fill(255);
+        self.build_builtin_tiles();
+        let loaded = decoded.len();
+        for (slot, rgba) in decoded {
+            self.blit_tile(slot, &rgba);
         }
 
         let fname = path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("Resource Pack");
-        self.source_label = format!("Minecraft Pack: {fname} ({loaded} textures)");
+        self.source_label = format!("Resource Pack: {fname} ({loaded} textures)");
+        self.revision += 1;
+        Ok(loaded)
+    }
+
+    /// Load an unzipped Minecraft Resource Pack folder directly (supports root pack folder or `block/` folder).
+    pub fn load_from_directory(&mut self, dir: &Path) -> Result<usize, String> {
+        let candidates = [
+            dir.join("assets").join("minecraft").join("textures").join("block"),
+            dir.join("assets").join("minecraft").join("textures").join("blocks"),
+            dir.to_path_buf(),
+        ];
+        let mut block_dir = candidates.into_iter().find(|p| p.is_dir());
+
+        // Also check one level down if user selected a wrapper directory containing the pack folder
+        if block_dir.as_deref() == Some(dir) {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let sub = entry.path();
+                    if sub.is_dir() {
+                        let nested = sub.join("assets").join("minecraft").join("textures").join("block");
+                        if nested.is_dir() {
+                            block_dir = Some(nested);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let block_dir = block_dir.ok_or_else(|| {
+            format!(
+                "Could not find assets/minecraft/textures/block/ inside {}",
+                dir.display()
+            )
+        })?;
+
+        let entries = std::fs::read_dir(&block_dir)
+            .map_err(|e| format!("Failed to read {}: {e}", block_dir.display()))?;
+        let mut decoded: Vec<(u16, Vec<u8>)> = Vec::new();
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+            {
+                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                    if let Some(&slot) = self.name_to_slot.get(stem) {
+                        if let Ok(bytes) = std::fs::read(&p) {
+                            if let Some(rgba) = Self::decode_tile_png(&bytes) {
+                                decoded.push((slot, rgba));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if decoded.is_empty() {
+            return Err(format!(
+                "No matching Minecraft block .png files found in {}",
+                block_dir.display()
+            ));
+        }
+
+        self.rgba.fill(255);
+        self.build_builtin_tiles();
+        let loaded = decoded.len();
+        for (slot, rgba) in decoded {
+            self.blit_tile(slot, &rgba);
+        }
+
+        let fname = dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Custom Pack");
+        self.source_label = format!("Resource Pack: {fname} ({loaded} textures)");
         self.revision += 1;
         Ok(loaded)
     }
@@ -487,6 +615,91 @@ impl MinecraftTextureAtlas {
                 500 + i * 13,
             );
         }
+
+        // Farmland (moist dark tilled furrows)
+        self.put_procedural_tile("farmland_moist", |x, y| {
+            let furrow = if y % 4 == 0 { -22 } else if y % 4 == 2 { 8 } else { 0 };
+            let d = (px_hash(x, y, 701) % 14) as i32 - 7 + furrow;
+            [
+                (82 + d).clamp(38, 125) as u8,
+                (52 + d).clamp(24, 92) as u8,
+                (34 + d / 2).clamp(16, 68) as u8,
+                255,
+            ]
+        });
+
+        // Golden ripe wheat stalks
+        self.put_procedural_tile("wheat", |x, y| {
+            let stalk = (x % 3 == 1) || (x % 4 == 0 && y > 3);
+            let n = px_hash(x, y, 709);
+            if stalk {
+                let d = (n % 24) as i32 - 12;
+                let tip = if y < 5 { 18 } else { 0 };
+                [
+                    (214 + d + tip).clamp(150, 248) as u8,
+                    (178 + d + tip / 2).clamp(120, 224) as u8,
+                    (58 + d / 2).clamp(28, 100) as u8,
+                    255,
+                ]
+            } else {
+                let d = (n % 16) as i32 - 8;
+                [
+                    (148 + d).clamp(90, 190) as u8,
+                    (132 + d).clamp(80, 175) as u8,
+                    (46 + d / 2).clamp(20, 80) as u8,
+                    255,
+                ]
+            }
+        });
+
+        // Meadow flower tiles (vibrant blooms over lush meadow greenery)
+        let mut put_flower = |name: &str, petal: [u8; 3], seed: usize| {
+            self.put_procedural_tile(name, |x, y| {
+                let n = px_hash(x, y, seed);
+                let cx = (x as i32 - 7).abs() + (y as i32 - 6).abs();
+                let cx2 = (x as i32 - 11).abs() + (y as i32 - 10).abs();
+                let cx3 = (x as i32 - 4).abs() + (y as i32 - 11).abs();
+                if cx <= 2 || cx2 <= 2 || cx3 <= 1 {
+                    let d = (n % 18) as i32 - 9;
+                    [
+                        (petal[0] as i32 + d).clamp(0, 255) as u8,
+                        (petal[1] as i32 + d).clamp(0, 255) as u8,
+                        (petal[2] as i32 + d).clamp(0, 255) as u8,
+                        255,
+                    ]
+                } else {
+                    let d = (n % 22) as i32 - 11;
+                    [
+                        (82 + d).clamp(40, 130) as u8,
+                        (142 + d).clamp(90, 190) as u8,
+                        (56 + d / 2).clamp(30, 95) as u8,
+                        255,
+                    ]
+                }
+            });
+        };
+        put_flower("poppy", [228, 42, 42], 719);
+        put_flower("dandelion", [246, 218, 48], 727);
+        put_flower("cornflower", [66, 118, 236], 733);
+        put_flower("oxeye_daisy", [244, 244, 236], 739);
+        put_flower("azure_bluet", [224, 236, 246], 743);
+
+        // Spruce trapdoor / timber shutter
+        self.put_procedural_tile("spruce_trapdoor", |x, y| {
+            let border = x < 2 || x > 13 || y < 2 || y > 13 || x == 7 || x == 8;
+            let iron = (x == 3 || x == 12) && (y == 3 || y == 12);
+            if iron {
+                [64, 66, 70, 255]
+            } else {
+                let d = (px_hash(x, y, 751) % 14) as i32 - 7 + if border { -18 } else { 4 };
+                [
+                    (104 + d).clamp(45, 145) as u8,
+                    (74 + d).clamp(30, 110) as u8,
+                    (42 + d / 2).clamp(18, 70) as u8,
+                    255,
+                ]
+            }
+        });
     }
 
     fn put_noise_tile(&mut self, name: &str, base: [u8; 3], amp: i32, seed: usize) {
@@ -668,14 +881,42 @@ impl MinecraftTextureAtlas {
         reg("oak_leaves", "oak_leaves", "oak_leaves", "oak_leaves", TintKind::FoliageBiome, TintKind::FoliageBiome, false);
         reg("jungle_leaves", "jungle_leaves", "jungle_leaves", "jungle_leaves", TintKind::FoliageBiome, TintKind::FoliageBiome, false);
 
-        // Fence/Wall/Slab aliases -> base material textures
+        // Fence/Wall/Slab/Stairs aliases -> base material textures
         reg("oak_fence", "oak_planks", "oak_planks", "oak_planks", TintKind::None, TintKind::None, false);
+        reg("oak_slab", "oak_planks", "oak_planks", "oak_planks", TintKind::None, TintKind::None, false);
+        reg("oak_stairs", "oak_planks", "oak_planks", "oak_planks", TintKind::None, TintKind::None, false);
         reg("spruce_fence", "spruce_planks", "spruce_planks", "spruce_planks", TintKind::None, TintKind::None, false);
         reg("spruce_slab", "spruce_planks", "spruce_planks", "spruce_planks", TintKind::None, TintKind::None, false);
+        reg("spruce_stairs", "spruce_planks", "spruce_planks", "spruce_planks", TintKind::None, TintKind::None, false);
+        reg("stripped_spruce_log", "spruce_log_top", "spruce_planks", "spruce_log_top", TintKind::None, TintKind::None, false);
         reg("stone_brick_wall", "stone_bricks", "stone_bricks", "stone_bricks", TintKind::None, TintKind::None, false);
         reg("stone_brick_slab", "stone_bricks", "stone_bricks", "stone_bricks", TintKind::None, TintKind::None, false);
+        reg("stone_brick_stairs", "stone_bricks", "stone_bricks", "stone_bricks", TintKind::None, TintKind::None, false);
         reg("deepslate_brick_wall", "deepslate_bricks", "deepslate_bricks", "deepslate_bricks", TintKind::None, TintKind::None, false);
+        reg("deepslate_brick_stairs", "deepslate_bricks", "deepslate_bricks", "deepslate_bricks", TintKind::None, TintKind::None, false);
+        reg("cobbled_deepslate_slab", "cobbled_deepslate", "cobbled_deepslate", "cobbled_deepslate", TintKind::None, TintKind::None, false);
         reg("cobblestone_slab", "cobblestone", "cobblestone", "cobblestone", TintKind::None, TintKind::None, false);
+        reg("cobblestone_stairs", "cobblestone", "cobblestone", "cobblestone", TintKind::None, TintKind::None, false);
+        reg("cobblestone_wall", "cobblestone", "cobblestone", "cobblestone", TintKind::None, TintKind::None, false);
+        reg("sandstone_stairs", "sandstone_top", "sandstone", "sandstone_top", TintKind::None, TintKind::None, false);
+        reg("dark_oak_stairs", "dark_oak_planks", "dark_oak_planks", "dark_oak_planks", TintKind::None, TintKind::None, false);
+        reg("dark_oak_slab", "dark_oak_planks", "dark_oak_planks", "dark_oak_planks", TintKind::None, TintKind::None, false);
+        reg("dark_oak_fence", "dark_oak_planks", "dark_oak_planks", "dark_oak_planks", TintKind::None, TintKind::None, false);
+        reg("deepslate_tile_stairs", "deepslate_tiles", "deepslate_tiles", "deepslate_tiles", TintKind::None, TintKind::None, false);
+        reg("deepslate_tile_slab", "deepslate_tiles", "deepslate_tiles", "deepslate_tiles", TintKind::None, TintKind::None, false);
+        reg("brick_stairs", "bricks", "bricks", "bricks", TintKind::None, TintKind::None, false);
+        reg("stripped_oak_log", "oak_log_top", "oak_planks", "oak_log_top", TintKind::None, TintKind::None, false);
+        reg("stripped_dark_oak_log", "dark_oak_log_top", "dark_oak_planks", "dark_oak_log_top", TintKind::None, TintKind::None, false);
+        reg("oak_door", "oak_planks", "spruce_trapdoor", "oak_planks", TintKind::None, TintKind::None, false);
+        reg("spruce_door", "spruce_planks", "spruce_trapdoor", "spruce_planks", TintKind::None, TintKind::None, false);
+        reg("glass_pane", "glass", "glass", "glass", TintKind::None, TintKind::None, false);
+        reg("farmland", "farmland_moist", "dirt", "dirt", TintKind::None, TintKind::None, false);
+        reg("wheat", "wheat", "wheat", "wheat", TintKind::None, TintKind::None, false);
+        reg("poppy", "poppy", "poppy", "poppy", TintKind::None, TintKind::None, false);
+        reg("dandelion", "dandelion", "dandelion", "dandelion", TintKind::None, TintKind::None, false);
+        reg("cornflower", "cornflower", "cornflower", "cornflower", TintKind::None, TintKind::None, false);
+        reg("oxeye_daisy", "oxeye_daisy", "oxeye_daisy", "oxeye_daisy", TintKind::None, TintKind::None, false);
+        reg("azure_bluet", "azure_bluet", "azure_bluet", "azure_bluet", TintKind::None, TintKind::None, false);
     }
 }
 
@@ -733,3 +974,50 @@ pub fn detect_minecraft_version_jars() -> Vec<PathBuf> {
     found.sort_by(|a, b| b.0.cmp(&a.0));
     found.into_iter().map(|(_, p)| p).collect()
 }
+
+/// Detect installed Minecraft Resource Packs (`.zip` archives and unzipped folders) inside `.minecraft/resourcepacks/`.
+pub fn detect_minecraft_resource_packs() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    #[cfg(target_os = "windows")]
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        roots.push(PathBuf::from(appdata).join(".minecraft").join("resourcepacks"));
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok(home) = std::env::var("HOME") {
+        roots.push(
+            PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("minecraft")
+                .join("resourcepacks"),
+        );
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(home) = std::env::var("HOME") {
+        roots.push(PathBuf::from(home).join(".minecraft").join("resourcepacks"));
+    }
+
+    let mut found: Vec<PathBuf> = Vec::new();
+    for root in roots {
+        if let Ok(entries) = std::fs::read_dir(&root) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file()
+                    && p.extension()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+                {
+                    found.push(p);
+                } else if p.is_dir()
+                    && (p.join("pack.mcmeta").exists()
+                        || p.join("assets").join("minecraft").join("textures").exists())
+                {
+                    found.push(p);
+                }
+            }
+        }
+    }
+    found.sort();
+    found
+}
+

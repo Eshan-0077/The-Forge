@@ -25,6 +25,8 @@ pub struct RenderFrameParams {
     pub time_sec: f32,
     /// Dynamic 3D overlay line segments `(p0, p1, rgb)` for selection box, transform gizmo, Edit Mode cursor, path preview!
     pub overlay_lines: Vec<([f32; 3], [f32; 3], [f32; 3])>,
+    /// Live translucent 3D ghost preview voxels `([wx, wy, wz], rgb)` before committing splines/layers!
+    pub ghost_voxels: Vec<([i32; 3], [f32; 3])>,
 }
 
 const VOXEL_VERT_SHADER: &str = r#"#version 330 core
@@ -135,6 +137,29 @@ void main() {
 }
 "#;
 
+const GHOST_VERT_SHADER: &str = r#"#version 330 core
+layout(location = 0) in vec3 a_pos;
+layout(location = 1) in vec3 a_color;
+layout(location = 2) in float a_shade;
+uniform mat4 u_view_proj;
+out vec3 v_color;
+out float v_shade;
+void main() {
+    v_color = a_color;
+    v_shade = a_shade;
+    gl_Position = u_view_proj * vec4(a_pos, 1.0);
+}
+"#;
+
+const GHOST_FRAG_SHADER: &str = r#"#version 330 core
+in vec3 v_color;
+in float v_shade;
+out vec4 f_color;
+void main() {
+    f_color = vec4(v_color * v_shade, 0.44);
+}
+"#;
+
 struct ChunkGlBuffer {
     opaque_vao: glow::VertexArray,
     opaque_vbo: glow::Buffer,
@@ -148,6 +173,7 @@ struct ChunkGlBuffer {
 pub struct TerrainGlRenderer {
     voxel_program: glow::Program,
     line_program: glow::Program,
+    ghost_program: glow::Program,
     atlas_tex: glow::Texture,
     uploaded_atlas_rev: u64,
 
@@ -161,6 +187,9 @@ pub struct TerrainGlRenderer {
 
     line_vao: glow::VertexArray,
     line_vbo: glow::Buffer,
+
+    ghost_vao: glow::VertexArray,
+    ghost_vbo: glow::Buffer,
 }
 
 impl TerrainGlRenderer {
@@ -168,6 +197,7 @@ impl TerrainGlRenderer {
         unsafe {
             let voxel_program = compile_program(gl, VOXEL_VERT_SHADER, VOXEL_FRAG_SHADER)?;
             let line_program = compile_program(gl, LINE_VERT_SHADER, LINE_FRAG_SHADER)?;
+            let ghost_program = compile_program(gl, GHOST_VERT_SHADER, GHOST_FRAG_SHADER)?;
 
             // Upload nearest-neighbor crisp 16x16 Minecraft texture atlas
             let atlas_tex = gl.create_texture().map_err(|e| e.to_string())?;
@@ -201,9 +231,22 @@ impl TerrainGlRenderer {
             gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, 24, 12);
             gl.bind_vertex_array(None);
 
+            let ghost_vao = gl.create_vertex_array().map_err(|e| e.to_string())?;
+            let ghost_vbo = gl.create_buffer().map_err(|e| e.to_string())?;
+            gl.bind_vertex_array(Some(ghost_vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(ghost_vbo));
+            gl.enable_vertex_attrib_array(0);
+            gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 28, 0);
+            gl.enable_vertex_attrib_array(1);
+            gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, 28, 12);
+            gl.enable_vertex_attrib_array(2);
+            gl.vertex_attrib_pointer_f32(2, 1, glow::FLOAT, false, 28, 24);
+            gl.bind_vertex_array(None);
+
             Ok(Self {
                 voxel_program,
                 line_program,
+                ghost_program,
                 atlas_tex,
                 uploaded_atlas_rev: atlas.revision,
                 chunks: HashMap::new(),
@@ -214,6 +257,8 @@ impl TerrainGlRenderer {
                 uploaded_obj_rev: 0,
                 line_vao,
                 line_vbo,
+                ghost_vao,
+                ghost_vbo,
             })
         }
     }
@@ -420,6 +465,31 @@ impl TerrainGlRenderer {
                 gl.disable(glow::BLEND);
             }
 
+            // 3b. Translucent 3D Ghost Preview Voxels (live non-destructive preview for Rivers, Paths, Bridges, Terraces & Massing!)
+            if !params.ghost_voxels.is_empty() {
+                let count = params.ghost_voxels.len().min(12_000);
+                let mut ghost_verts: Vec<f32> = Vec::with_capacity(count * 36 * 7);
+                for &(pos, col) in params.ghost_voxels.iter().take(count) {
+                    append_ghost_cube(&mut ghost_verts, pos, col);
+                }
+                gl.enable(glow::BLEND);
+                gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+                gl.depth_mask(false);
+                gl.enable(glow::CULL_FACE);
+                gl.use_program(Some(self.ghost_program));
+                set_uniform_mat4(gl, self.ghost_program, "u_view_proj", &vp);
+                gl.bind_vertex_array(Some(self.ghost_vao));
+                gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.ghost_vbo));
+                gl.buffer_data_u8_slice(
+                    glow::ARRAY_BUFFER,
+                    f32_slice_as_u8(&ghost_verts),
+                    glow::STREAM_DRAW,
+                );
+                gl.draw_arrays(glow::TRIANGLES, 0, (ghost_verts.len() / 7) as i32);
+                gl.depth_mask(true);
+                gl.disable(glow::BLEND);
+            }
+
             // 4. Overlay 3D Lines: Blender Selection Box, RGB Transform Gizmos, Edit Mode Voxel Cursor, Path Preview & Weather!
             let mut line_verts: Vec<f32> = Vec::with_capacity(params.overlay_lines.len() * 12 + 3000);
             for &(p0, p1, col) in &params.overlay_lines {
@@ -474,13 +544,45 @@ impl TerrainGlRenderer {
         unsafe {
             gl.delete_program(self.voxel_program);
             gl.delete_program(self.line_program);
+            gl.delete_program(self.ghost_program);
             gl.delete_texture(self.atlas_tex);
             gl.delete_vertex_array(self.obj_vao);
             gl.delete_buffer(self.obj_vbo);
             gl.delete_vertex_array(self.line_vao);
             gl.delete_buffer(self.line_vbo);
+            gl.delete_vertex_array(self.ghost_vao);
+            gl.delete_buffer(self.ghost_vbo);
         }
     }
+}
+
+/// Emit a slightly expanded translucent 3D cube (6 faces, CCW outward winding) with directional face shading.
+fn append_ghost_cube(out: &mut Vec<f32>, pos: [i32; 3], col: [f32; 3]) {
+    let x0 = pos[0] as f32 - 0.015;
+    let y0 = pos[1] as f32 - 0.015;
+    let z0 = pos[2] as f32 - 0.015;
+    let x1 = pos[0] as f32 + 1.015;
+    let y1 = pos[1] as f32 + 1.015;
+    let z1 = pos[2] as f32 + 1.015;
+
+    let mut push_quad = |a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3], shade: f32| {
+        for p in [a, b, c, a, c, d] {
+            out.extend_from_slice(&[p[0], p[1], p[2], col[0], col[1], col[2], shade]);
+        }
+    };
+
+    // +Y top
+    push_quad([x0, y1, z1], [x1, y1, z1], [x1, y1, z0], [x0, y1, z0], 1.05);
+    // -Y bottom
+    push_quad([x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1], 0.58);
+    // +X east
+    push_quad([x1, y0, z1], [x1, y0, z0], [x1, y1, z0], [x1, y1, z1], 0.80);
+    // -X west
+    push_quad([x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0], 0.80);
+    // +Z south
+    push_quad([x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1], 0.90);
+    // -Z north
+    push_quad([x1, y0, z0], [x0, y0, z0], [x0, y1, z0], [x1, y1, z0], 0.90);
 }
 
 /// Generate subtle falling Rain streaks, Snowflakes, or Cherry Blossom petals around camera.

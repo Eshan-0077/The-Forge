@@ -4,12 +4,14 @@ use rayon::prelude::*;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerrainPreset {
     FlatGrassY64,
+    AlpineValley,
+    TerracedCoastline,
+    FantasyHighlands,
     OceanCanvas,
     AlpineMountains,
     VolcanicIsland,
     GrandCanyon,
     TropicalArchipelago,
-    RollingHighlands,
     CraterCaldera,
 }
 
@@ -17,12 +19,14 @@ impl TerrainPreset {
     pub fn all() -> &'static [Self] {
         &[
             Self::FlatGrassY64,
+            Self::AlpineValley,
+            Self::TerracedCoastline,
+            Self::FantasyHighlands,
             Self::OceanCanvas,
             Self::AlpineMountains,
             Self::VolcanicIsland,
             Self::GrandCanyon,
             Self::TropicalArchipelago,
-            Self::RollingHighlands,
             Self::CraterCaldera,
         ]
     }
@@ -30,13 +34,30 @@ impl TerrainPreset {
     pub fn label(self) -> &'static str {
         match self {
             Self::FlatGrassY64 => "Flat Grass World (Y = 64)",
+            Self::AlpineValley => "Alpine Valley (Glacial Basin)",
+            Self::TerracedCoastline => "Terraced Coastline & Coves",
+            Self::FantasyHighlands => "Fantasy Highlands & Spires",
             Self::OceanCanvas => "Ocean World (Y = 48 Seabed)",
             Self::AlpineMountains => "Alpine Ridged Mountains",
             Self::VolcanicIsland => "Volcanic Island Caldera",
             Self::GrandCanyon => "Canyon & Terraced Mesas",
             Self::TropicalArchipelago => "Tropical Archipelago",
-            Self::RollingHighlands => "Rolling Highlands & Valley",
             Self::CraterCaldera => "Meteor Impact Crater",
+        }
+    }
+
+    pub fn recommended_biome(self) -> u8 {
+        match self {
+            Self::FlatGrassY64 => 0,       // Plains
+            Self::AlpineValley => 1,       // Meadow
+            Self::TerracedCoastline => 2,  // Forest
+            Self::FantasyHighlands => 7,   // Cherry Grove
+            Self::OceanCanvas => 14,       // Ocean
+            Self::AlpineMountains => 1,    // Meadow
+            Self::VolcanicIsland => 6,     // Stony Peaks
+            Self::GrandCanyon => 9,        // Badlands
+            Self::TropicalArchipelago => 10, // Jungle
+            Self::CraterCaldera => 6,      // Stony Peaks
         }
     }
 }
@@ -105,6 +126,44 @@ pub fn generate_heightfield(
             let h = match preset {
                 TerrainPreset::FlatGrassY64 => 64.0,
                 TerrainPreset::OceanCanvas => 48.0,
+                TerrainPreset::AlpineValley => {
+                    // Broad glacial U-shaped meadow valley meandering down the middle, towering peaks on both flanks!
+                    let meander = (nx * 2.4).sin() * 0.22 + fbm(x, z, 2, 0.004) * 0.14;
+                    let valley_d = (nz - meander).abs();
+                    let u_bowl = (valley_d / 0.72).clamp(0.0, 1.35).powf(2.15);
+                    let peaks = ridged(x, z, 5, 0.0085).powf(1.25) * 92.0 * u_bowl;
+                    let floor_undul = fbm(x, z, 4, 0.006) * 8.5;
+                    let stream = if valley_d < 0.07 {
+                        -(1.0 - valley_d / 0.07).powi(2) * 5.0
+                    } else {
+                        0.0
+                    };
+                    65.0 + u_bowl * 32.0 + peaks + floor_undul + stream
+                }
+                TerrainPreset::TerracedCoastline => {
+                    // Sweeping coastal cove on -Z transitioning up into stepped terraced green hills on +Z
+                    let cove = (nx * 2.8 + fbm(x, z, 2, 0.005) * 0.6).cos() * 0.22;
+                    let land_t = ((nz + 0.18 + cove) * 0.85).clamp(-0.5, 1.2);
+                    let base = 54.0 + land_t * 68.0 + fbm(x, z, 4, 0.007) * 14.0;
+                    if base > 66.0 {
+                        // Gentle natural coastal terraces above sea level
+                        let rel = base - 66.0;
+                        let step = 6.0;
+                        66.0 + (rel / step).floor() * step
+                            + ((rel % step) / step).powf(2.4) * step
+                    } else {
+                        base
+                    }
+                }
+                TerrainPreset::FantasyHighlands => {
+                    // Dramatic plateau highlands & soaring ridged spires separated by lush mist valleys
+                    let warp_x = x + fbm(x, z, 3, 0.005) * 28.0;
+                    let warp_z = z + fbm(x + 71.0, z - 43.0, 3, 0.005) * 28.0;
+                    let broad = fbm(warp_x, warp_z, 4, 0.005);
+                    let spires = ridged(warp_x, warp_z, 5, 0.010).powf(1.8) * 88.0;
+                    let plateau = (broad * 1.4).clamp(-0.5, 0.85) * 42.0;
+                    68.0 + plateau + spires
+                }
                 TerrainPreset::AlpineMountains => {
                     let warp_x = x + fbm(x, z, 3, 0.006) * 32.0;
                     let warp_z = z + fbm(x + 91.0, z + 37.0, 3, 0.006) * 32.0;
@@ -141,11 +200,6 @@ pub fn generate_heightfield(
                     let detail = ridged(x, z, 4, 0.015);
                     let falloff = (1.0 - (radial / 1.05).powi(3)).clamp(0.0, 1.0);
                     48.0 + (base * 36.0 + detail * 32.0 + 18.0) * falloff
-                }
-                TerrainPreset::RollingHighlands => {
-                    let hills = fbm(x, z, 5, 0.006) * 28.0;
-                    let fine = fbm(x + 200.0, z - 120.0, 3, 0.018) * 6.0;
-                    70.0 + hills + fine
                 }
                 TerrainPreset::CraterCaldera => {
                     let rim = (-((radial - 0.42) / 0.14).powi(2)).exp() * 54.0;

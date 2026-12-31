@@ -1,6 +1,7 @@
 use crate::assets::brushes::BrushAlpha;
 use crate::assets::dem::{fetch_real_world_dem, geocode_place};
 use crate::assets::model_importer::{import_3d_model_bytes, VoxelizerOptions};
+use crate::export::bp::parse_bp_bytes;
 use crate::export::schem::{parse_bo2_text, parse_schematic_bytes};
 use crate::world::material_rules::MaterialPalettePreset;
 use crate::world::objects::VoxelObject;
@@ -364,6 +365,18 @@ fn dispatch_imported_bytes(
                 let _ = tx.send(WebAssetEvent::Error(e));
             }
         }
+    } else if lower.ends_with(".bp") {
+        match parse_bp_bytes(bytes, safe_id, stem, source) {
+            Ok(obj) => {
+                let _ = tx.send(WebAssetEvent::ObjectsReady {
+                    objects: vec![obj],
+                    source_label: filename.to_string(),
+                });
+            }
+            Err(e) => {
+                let _ = tx.send(WebAssetEvent::Error(e));
+            }
+        }
     } else if lower.ends_with(".bo2") {
         let text = String::from_utf8_lossy(bytes);
         match parse_bo2_text(&text, safe_id, stem, source) {
@@ -415,7 +428,7 @@ fn dispatch_imported_bytes(
                     });
                 } else {
                     let _ = tx.send(WebAssetEvent::Error(
-                        "ZIP archive contained no .schem, .bo2, or image files".into(),
+                        "ZIP archive contained no .schem, .bp, .bo2, or image files".into(),
                     ));
                 }
             }
@@ -440,8 +453,13 @@ fn dispatch_imported_bytes(
             }
         }
     } else {
-        // Fallback auto-sniff: try schematic NBT, then image, then BO2 text
+        // Fallback auto-sniff: try schematic NBT, .bp blueprint, image, then BO2 text
         if let Ok(obj) = parse_schematic_bytes(bytes, safe_id.clone(), stem, source) {
+            let _ = tx.send(WebAssetEvent::ObjectsReady {
+                objects: vec![obj],
+                source_label: filename.to_string(),
+            });
+        } else if let Ok(obj) = parse_bp_bytes(bytes, safe_id.clone(), stem, source) {
             let _ = tx.send(WebAssetEvent::ObjectsReady {
                 objects: vec![obj],
                 source_label: filename.to_string(),
@@ -461,7 +479,7 @@ fn dispatch_imported_bytes(
             });
         } else {
             let _ = tx.send(WebAssetEvent::Error(format!(
-                "Could not recognize asset format for '{filename}'. Supported: .schem, .schematic, .bo2, .png/.jpg/.webp, .json, .zip"
+                "Could not recognize asset format for '{filename}'. Supported: .schem, .schematic, .bp, .bo2, .obj, .glb, .stl, .png/.jpg/.webp, .json, .zip"
             )));
         }
     }
@@ -496,6 +514,10 @@ fn extract_zip_pack(bytes: &[u8], source: &str) -> Result<(Vec<VoxelObject>, Vec
         }
         if lower.ends_with(".schem") || lower.ends_with(".schematic") {
             if let Ok(obj) = parse_schematic_bytes(&buf, id, stem, source) {
+                objects.push(obj);
+            }
+        } else if lower.ends_with(".bp") {
+            if let Ok(obj) = parse_bp_bytes(&buf, id, stem, source) {
                 objects.push(obj);
             }
         } else if lower.ends_with(".bo2") {

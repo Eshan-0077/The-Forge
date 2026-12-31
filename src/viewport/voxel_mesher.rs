@@ -208,29 +208,74 @@ pub fn build_chunk_mesh(
         }
     }
 
-    // 4. Emit explicit 3D `voxel_edits` belonging to this chunk (paths, retaining walls, arched bridges, lanterns!)
+    // 4. Emit explicit 3D `voxel_edits` belonging to this chunk (paths, bridges, 3D SDF landforms, terraces, buildings!)
+    let is_solid_at = |tx: i32, ty: i32, tz: i32| -> bool {
+        if let Some(b) = world.voxel_edits.get(&(tx, ty, tz)) {
+            return b != "minecraft:air" && b != "minecraft:water";
+        }
+        if tx >= 0 && tx < world.width as i32 && tz >= 0 && tz < world.depth as i32 {
+            return ty <= world.height_at(tx as usize, tz as usize).round() as i32;
+        }
+        false
+    };
+
+    let stone_map = atlas.lookup_block("minecraft:stone");
     for (&(vx, vy, vz), block_id) in &world.voxel_edits {
         if vx < x_start as i32
             || vx >= x_end as i32
             || vz < z_start as i32
             || vz >= z_end as i32
-            || block_id == "minecraft:air"
         {
             continue;
         }
+
+        if block_id == "minecraft:air" {
+            // Watertight interior faces for 3D SDF cliff undercuts & carved arches:
+            // emit faces of solid terrain neighbors that face into this carved air voxel!
+            let adj: [(i32, i32, i32, usize); 6] = [
+                (0, -1, 0, 0), // solid below -> needs its +Y top face
+                (0, 1, 0, 1),  // solid above -> needs its -Y bottom face (overhang ceiling!)
+                (-1, 0, 0, 2), // solid west  -> needs its +X east face
+                (1, 0, 0, 3),  // solid east  -> needs its -X west face
+                (0, 0, -1, 4), // solid north -> needs its +Z south face
+                (0, 0, 1, 5),  // solid south -> needs its -Z north face
+            ];
+            for &(dx, dy, dz, face_idx) in &adj {
+                let nx = vx + dx;
+                let ny = vy + dy;
+                let nz = vz + dz;
+                if nx < 0 || nx >= world.width as i32 || nz < 0 || nz >= world.depth as i32 {
+                    continue;
+                }
+                // Explicit solid voxel_edits already emit their own faces in the branch below
+                if world.voxel_edits.contains_key(&(nx, ny, nz)) {
+                    continue;
+                }
+                let nh = world.height_at(nx as usize, nz as usize).round() as i32;
+                if ny <= nh {
+                    let biome = biome_by_index(
+                        world.biomes[nz as usize * world.width + nx as usize],
+                    );
+                    let mut mask = [false; 6];
+                    mask[face_idx] = true;
+                    emit_voxel_cube_culled(
+                        &mut opaque,
+                        nx as f32,
+                        ny as f32,
+                        nz as f32,
+                        &stone_map,
+                        biome,
+                        mask,
+                    );
+                }
+            }
+            continue;
+        }
+
         let bm = atlas.lookup_block(block_id);
         let biome = biome_by_index(
             world.biomes[(vz as usize).min(world.depth - 1) * world.width + (vx as usize).min(world.width - 1)],
         );
-        let is_solid_at = |tx: i32, ty: i32, tz: i32| -> bool {
-            if let Some(b) = world.voxel_edits.get(&(tx, ty, tz)) {
-                return b != "minecraft:air" && b != "minecraft:water";
-            }
-            if tx >= 0 && tx < world.width as i32 && tz >= 0 && tz < world.depth as i32 {
-                return ty <= world.height_at(tx as usize, tz as usize).round() as i32;
-            }
-            false
-        };
 
         let target = if bm.is_liquid { &mut water } else { &mut opaque };
         emit_voxel_cube_culled(
