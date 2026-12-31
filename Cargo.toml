@@ -1,8 +1,8 @@
 [package]
 name = "the_forge"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
-description = "The Forge — 3D Minecraft cubic voxel world sculptor, winding path & bridge maker, and Blender-style 3D model editor with Anvil (.mca) & Sponge Schematic (.schem) export"
+description = "The Forge — Next-gen assisted 3D Minecraft cubic voxel world studio with non-destructive layers, tension splines, 3D SDF landforms, Grove Library, Architectural Massing, and Blender-style 3D model editing"
 license = "MIT"
 
 [dependencies]

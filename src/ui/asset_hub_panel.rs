@@ -3,14 +3,18 @@ use crate::assets::dem::curated_dem_landmarks;
 use crate::assets::model_importer::{import_3d_model_file, VoxelizerOptions};
 use crate::assets::web_hub::{HeightmapTarget, WebAssetHub};
 use crate::tools::{BrushFalloff, BrushSettings, ToolKind};
-use crate::world::blocks::VoxelPaletteFilter;
+use crate::world::blocks::{block_color, VoxelPaletteFilter};
+use crate::world::groves::GroveScatterParams;
+use crate::world::layers::LayerKind;
 use crate::world::material_rules::builtin_material_palettes;
+use crate::world::objects::{GroveCategory, VoxelObject};
 use crate::world::terrain::TerrainWorld;
-use egui::{Color32, RichText, Ui};
+use egui::{Color32, Pos2, RichText, Stroke, Ui};
 use glam::Vec3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AssetHubTab {
+    GroveLibrary,
     ModelsAndSchematics,
     RealWorldElevation,
     MaterialPalettes,
@@ -20,6 +24,8 @@ pub enum AssetHubTab {
 pub struct AssetHubUiState {
     pub open: bool,
     pub tab: AssetHubTab,
+    pub grove_category: GroveCategory,
+    pub preview_yaw_deg: f32,
     pub place_search: String,
     pub dem_zoom: u32,
     pub dem_min_y: f32,
@@ -37,7 +43,9 @@ impl Default for AssetHubUiState {
         Self {
             // Closed on startup so the crisp Minecraft 3D viewport is completely unobstructed!
             open: false,
-            tab: AssetHubTab::ModelsAndSchematics,
+            tab: AssetHubTab::GroveLibrary,
+            grove_category: GroveCategory::Oak,
+            preview_yaw_deg: 35.0,
             place_search: String::new(),
             dem_zoom: 11,
             dem_min_y: 52.0,
@@ -66,16 +74,21 @@ pub fn draw_asset_hub_window(
     }
 
     let mut is_open = ui_state.open;
-    egui::Window::new("Asset Library")
+    egui::Window::new("Asset & Grove Library")
         .open(&mut is_open)
-        .default_size([740.0, 520.0])
+        .default_size([780.0, 560.0])
         .resizable(true)
         .show(ctx, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(
+                    &mut ui_state.tab,
+                    AssetHubTab::GroveLibrary,
+                    "Grove Library",
+                );
                 ui.selectable_value(
                     &mut ui_state.tab,
                     AssetHubTab::ModelsAndSchematics,
-                    "3D Models & Schematics",
+                    "3D Models & Web Search",
                 );
                 ui.selectable_value(
                     &mut ui_state.tab,
@@ -112,6 +125,9 @@ pub fn draw_asset_hub_window(
             ui.add_space(4.0);
 
             egui::ScrollArea::vertical().show(ui, |ui| match ui_state.tab {
+                AssetHubTab::GroveLibrary => {
+                    draw_grove_library_tab(ui, ui_state, hub, world, brush, status_toast);
+                }
                 AssetHubTab::ModelsAndSchematics => {
                     draw_models_tab(ui, ui_state, hub, world, brush, status_toast);
                 }
@@ -127,6 +143,258 @@ pub fn draw_asset_hub_window(
             });
         });
     ui_state.open = is_open;
+}
+
+fn draw_grove_library_tab(
+    ui: &mut Ui,
+    ui_state: &mut AssetHubUiState,
+    hub: &mut WebAssetHub,
+    world: &mut TerrainWorld,
+    brush: &mut BrushSettings,
+    status_toast: &mut String,
+) {
+    // Drag-and-drop & import header bar
+    egui::Frame::group(ui.style())
+        .fill(Color32::from_rgb(18, 24, 32))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button(
+                        RichText::new("Import .schem / .bp / .bo2...")
+                            .strong()
+                            .color(Color32::from_rgb(130, 235, 165)),
+                    )
+                    .clicked()
+                {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Minecraft Schematics & Blueprints", &["schem", "schematic", "bp", "bo2"])
+                        .pick_file()
+                    {
+                        hub.import_local_file(&path, HeightmapTarget::EquipAsBrush);
+                    }
+                }
+                if ui
+                    .button(
+                        RichText::new(format!("Scatter {} Grove Layer", ui_state.grove_category.label()))
+                            .strong()
+                            .color(Color32::from_rgb(110, 220, 255)),
+                    )
+                    .on_hover_text("Create a non-destructive procedural grove scatter layer using all assets in this category")
+                    .clicked()
+                {
+                    let seed = rand::random::<u64>() % 100_000 + 1;
+                    let n = world.layers.len() + 1;
+                    let mut params = GroveScatterParams::default();
+                    params.category = ui_state.grove_category;
+                    world.add_layer(
+                        format!("{} Grove #{n}", ui_state.grove_category.label()),
+                        LayerKind::GroveScatter(params),
+                        seed,
+                    );
+                    *status_toast = format!(
+                        "Added non-destructive {} Grove layer (tune density & spacing in Layers tab).",
+                        ui_state.grove_category.label()
+                    );
+                }
+                ui.add(
+                    egui::Slider::new(&mut ui_state.preview_yaw_deg, 0.0..=360.0)
+                        .text("Preview Angle°"),
+                );
+            });
+            ui.label(
+                RichText::new("Tip: Drag & drop .schem, .bp, .bo2, .obj, or .glb files directly onto The Forge window to add them here.")
+                    .small()
+                    .weak(),
+            );
+        });
+
+    ui.add_space(6.0);
+
+    // Category filter bar with counts
+    ui.horizontal_wrapped(|ui| {
+        for &cat in GroveCategory::all() {
+            let count = world
+                .object_order
+                .iter()
+                .filter(|id| {
+                    world
+                        .objects
+                        .get(*id)
+                        .is_some_and(|o| o.grove_category() == cat)
+                })
+                .count();
+            ui.selectable_value(
+                &mut ui_state.grove_category,
+                cat,
+                format!("{} ({count})", cat.label()),
+            );
+        }
+    });
+
+    ui.separator();
+
+    let matching_ids: Vec<String> = world
+        .object_order
+        .iter()
+        .filter(|id| {
+            world
+                .objects
+                .get(*id)
+                .is_some_and(|o| o.grove_category() == ui_state.grove_category)
+        })
+        .cloned()
+        .collect();
+
+    if matching_ids.is_empty() {
+        ui.label(
+            RichText::new(format!(
+                "No assets in '{}' yet. Drag & drop a .schem / .bp file or reassign any asset below.",
+                ui_state.grove_category.label()
+            ))
+            .weak(),
+        );
+        return;
+    }
+
+    let mut retag: Option<(String, GroveCategory)> = None;
+    let mut spawn_id: Option<String> = None;
+
+    for id in matching_ids {
+        let Some(obj) = world.objects.get(&id).cloned() else {
+            continue;
+        };
+        let dims = obj.dimensions();
+        let height = obj.height_blocks();
+        egui::Frame::group(ui.style())
+            .fill(Color32::from_rgb(20, 24, 32))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    // Crisp interactive 3D Isometric Voxel Preview canvas!
+                    draw_voxel_object_preview(ui, &obj, ui_state.preview_yaw_deg, 88.0);
+
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(&obj.name).strong().size(14.0));
+                        ui.label(
+                            RichText::new(format!(
+                                "Height: {} blocks  •  Footprint: {}×{}  •  Voxels: {}",
+                                height,
+                                dims[0],
+                                dims[2],
+                                obj.voxels.len()
+                            ))
+                            .small()
+                            .color(Color32::from_rgb(165, 215, 245)),
+                        );
+                        ui.label(
+                            RichText::new(format!("Source: {}", obj.source))
+                                .small()
+                                .weak(),
+                        );
+
+                        ui.horizontal(|ui| {
+                            if ui.small_button("Equip Scatter Brush").clicked() {
+                                brush.selected_object_id = obj.id.clone();
+                                brush.tool = ToolKind::ObjectScatter;
+                                *status_toast = format!("Equipped '{}' on Forest/Prop Scatter Brush", obj.name);
+                            }
+                            if ui.small_button("Place as 3D Object").clicked() {
+                                spawn_id = Some(obj.id.clone());
+                            }
+                            let cur_cat = obj.grove_category();
+                            egui::ComboBox::from_id_salt(format!("grove_cat_{}", obj.id))
+                                .width(85.0)
+                                .selected_text(cur_cat.label())
+                                .show_ui(ui, |ui| {
+                                    for &c in GroveCategory::all() {
+                                        if ui.selectable_label(cur_cat == c, c.label()).clicked() {
+                                            retag = Some((obj.id.clone(), c));
+                                        }
+                                    }
+                                });
+                        });
+                    });
+                });
+            });
+        ui.add_space(4.0);
+    }
+
+    if let Some((oid, new_cat)) = retag {
+        if let Some(o) = world.objects.get_mut(&oid) {
+            o.grove_tag = Some(new_cat);
+            *status_toast = format!("Moved '{}' to {} category", o.name, new_cat.label());
+        }
+    }
+    if let Some(oid) = spawn_id {
+        let cx = world.width as f32 * 0.5;
+        let cz = world.depth as f32 * 0.5;
+        let cy = world.sample_height_bilinear(cx, cz) + 1.0;
+        if let Some(uid) = world.spawn_scene_object(&oid, Vec3::new(cx, cy, cz)) {
+            brush.selected_object_id = oid;
+            brush.tool = ToolKind::ModelPlace;
+            *status_toast = format!("Placed 3D Scene Object #{uid} at world center");
+        }
+    }
+}
+
+/// Render a fast, shaded 3D isometric preview of any `VoxelObject` directly into an egui canvas!
+fn draw_voxel_object_preview(ui: &mut Ui, obj: &VoxelObject, yaw_deg: f32, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 5.0, Color32::from_rgb(13, 17, 24));
+    painter.rect_stroke(rect, 5.0, Stroke::new(1.0_f32, Color32::from_rgb(44, 54, 70)));
+
+    if obj.voxels.is_empty() {
+        return;
+    }
+
+    let dims = obj.dimensions();
+    let max_dim = (dims[0].max(dims[1]).max(dims[2]) as f32).max(1.0);
+    let cx = (obj.min_bounds[0] + obj.max_bounds[0]) as f32 * 0.5;
+    let cy = (obj.min_bounds[1] + obj.max_bounds[1]) as f32 * 0.5;
+    let cz = (obj.min_bounds[2] + obj.max_bounds[2]) as f32 * 0.5;
+
+    let yaw = yaw_deg.to_radians();
+    let cos_y = yaw.cos();
+    let sin_y = yaw.sin();
+    let pitch = 24.0f32.to_radians();
+    let cos_p = pitch.cos();
+    let sin_p = pitch.sin();
+
+    // Sample cleanly if very large model (> 1400 voxels) so UI stays 60fps
+    let stride = (obj.voxels.len() / 1200).max(1);
+    let mut projected: Vec<(f32, f32, f32, [f32; 3])> =
+        Vec::with_capacity((obj.voxels.len() / stride) + 1);
+
+    let scale = (size * 0.76) / (max_dim * 1.25);
+    let half_vox = (scale * 0.64).clamp(1.2, 6.0);
+
+    for v in obj.voxels.iter().step_by(stride) {
+        let x = v.x as f32 - cx;
+        let y = v.y as f32 - cy;
+        let z = v.z as f32 - cz;
+        let rx = x * cos_y - z * sin_y;
+        let rz = x * sin_y + z * cos_y;
+        let py = y * cos_p - rz * sin_p;
+        let depth = y * sin_p + rz * cos_p;
+        let sx = rect.center().x + rx * scale;
+        let sy = rect.center().y - py * scale;
+        let c = block_color(&v.block_id);
+        // Subtle vertical gradient lighting so canopy tops pop nicely!
+        let shade = (0.78 + ((v.y - obj.min_bounds[1]) as f32 / (dims[1].max(1) as f32)) * 0.30)
+            .clamp(0.65, 1.12);
+        projected.push((depth, sx, sy, [c[0] * shade, c[1] * shade, c[2] * shade]));
+    }
+
+    projected.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    for (_, sx, sy, c) in projected {
+        let col = Color32::from_rgb(
+            (c[0].clamp(0.0, 1.0) * 255.0) as u8,
+            (c[1].clamp(0.0, 1.0) * 255.0) as u8,
+            (c[2].clamp(0.0, 1.0) * 255.0) as u8,
+        );
+        let r = egui::Rect::from_center_size(Pos2::new(sx, sy), egui::vec2(half_vox * 2.0, half_vox * 2.0));
+        painter.rect_filled(r, 0.5, col);
+    }
 }
 
 fn draw_models_tab(
@@ -193,9 +461,9 @@ fn draw_models_tab(
                     }
                 }
             }
-            if ui.button("Load Schematic (.schem / .bo2)...").clicked() {
+            if ui.button("Load Schematic / Blueprint (.schem / .bp / .bo2)...").clicked() {
                 if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Minecraft Schematics", &["schem", "schematic", "bo2"])
+                    .add_filter("Minecraft Schematics & Blueprints", &["schem", "schematic", "bp", "bo2"])
                     .pick_file()
                 {
                     hub.import_local_file(&path, HeightmapTarget::EquipAsBrush);

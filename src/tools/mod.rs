@@ -56,13 +56,16 @@ pub enum ToolKind {
     RaiseLower,
     Smooth,
     Flatten,
+    SitePad,
     Terrace,
     StampBrush,
     HydraulicErode,
+    RiverSpline,
     RiverWater,
     PathBridge,
     BlockPaint,
     BiomePaint,
+    MassingBrush,
     ModelPlace,
     ObjectScatter,
 }
@@ -73,13 +76,16 @@ impl ToolKind {
             Self::RaiseLower,
             Self::Smooth,
             Self::Flatten,
+            Self::SitePad,
             Self::Terrace,
             Self::StampBrush,
             Self::HydraulicErode,
+            Self::RiverSpline,
             Self::RiverWater,
             Self::PathBridge,
             Self::BlockPaint,
             Self::BiomePaint,
+            Self::MassingBrush,
             Self::ModelPlace,
             Self::ObjectScatter,
         ]
@@ -90,13 +96,16 @@ impl ToolKind {
             Self::RaiseLower => "Sculpt (Raise / Lower)",
             Self::Smooth => "Smooth",
             Self::Flatten => "Flatten",
+            Self::SitePad => "Site Flatten Pad",
             Self::Terrace => "Terrace / Strata",
             Self::StampBrush => "Alpha Stamp",
             Self::HydraulicErode => "Erosion Brush",
-            Self::RiverWater => "Ocean / River Carve",
-            Self::PathBridge => "Path & Bridge Maker",
+            Self::RiverSpline => "Spline River",
+            Self::RiverWater => "Ocean / Water Brush",
+            Self::PathBridge => "Spline Path & Bridge",
             Self::BlockPaint => "Paint Block",
             Self::BiomePaint => "Biome Brush",
+            Self::MassingBrush => "Building Massing",
             Self::ModelPlace => "3D Model / Select",
             Self::ObjectScatter => "Forest / Prop Scatter",
         }
@@ -104,18 +113,21 @@ impl ToolKind {
 
     pub fn hint(self) -> &'static str {
         match self {
-            Self::RaiseLower => "LMB: Raise  |  Shift+LMB: Lower (auto-fills Ocean below sea level)",
-            Self::Smooth => "LMB: Smooth blocky terrain elevation",
-            Self::Flatten => "LMB: Level terrain to sampled Y height",
-            Self::Terrace => "LMB: Step terrain into crisp Minecraft cliff terraces",
-            Self::StampBrush => "LMB: Stamp active alpha brush  |  Shift+LMB: Carve",
-            Self::HydraulicErode => "LMB: Carve natural rain gullies under brush",
-            Self::RiverWater => "LMB: Carve water channel  |  Shift+LMB: Raise above water",
-            Self::PathBridge => "LMB: Add path waypoint  |  Click 'Build Path' to generate winding trail & bridges",
-            Self::BlockPaint => "LMB: Paint Minecraft block  |  Shift+LMB: Restore Auto-Texture",
-            Self::BiomePaint => "LMB: Paint Minecraft biome (updates grass, water, fog & weather live)",
-            Self::ModelPlace => "Click a 3D model to select, or click terrain to place active model  |  Tab: Edit Mode",
-            Self::ObjectScatter => "LMB: Brush trees & boulders  |  Shift+LMB: Erase scattered props",
+            Self::RaiseLower => "LMB: raise  |  Shift+LMB: lower (auto-ocean)  |  [ / ]: size  |  RMB: orbit",
+            Self::Smooth => "LMB: smooth terrain  |  [ / ]: size  |  RMB: orbit",
+            Self::Flatten => "LMB: flatten to clicked Y height  |  [ / ]: size  |  RMB: orbit",
+            Self::SitePad => "Hover: live 3D pad preview  |  Click: place feathered build pad (Auto-Y)  |  [ / ]: radius",
+            Self::Terrace => "LMB: step terrain into crisp terraces  |  [ / ]: size  |  RMB: orbit",
+            Self::StampBrush => "LMB: stamp alpha brush  |  Shift+LMB: carve  |  [ / ]: size",
+            Self::HydraulicErode => "LMB: erode natural gullies under brush  |  [ / ]: size",
+            Self::RiverSpline => "Click: add point  |  Drag point: move  |  Drag segment: curve  |  Scroll on point: tension  |  Enter: apply",
+            Self::RiverWater => "LMB: carve water channel  |  Shift+LMB: raise above water  |  [ / ]: size",
+            Self::PathBridge => "Click: add point  |  Drag point: move  |  Drag segment: curve  |  Scroll on point: tension  |  Enter: apply",
+            Self::BlockPaint => "LMB: paint block  |  Shift+LMB: restore auto-material  |  [ / ]: size",
+            Self::BiomePaint => "LMB: paint Minecraft biome (live grass, water, sky, fog & weather)  |  [ / ]: size",
+            Self::MassingBrush => "Click: add building volume (Auto-Y stack)  |  R: rotate facing  |  Backspace: undo volume  |  Enter: apply style",
+            Self::ModelPlace => "Click model: select  |  Click terrain: place  |  G/R/S (+ X/Y/Z): transform  |  Tab: Edit Mode",
+            Self::ObjectScatter => "LMB: scatter props  |  Shift+LMB: erase props  |  [ / ]: size",
         }
     }
 }
@@ -445,13 +457,15 @@ pub fn apply_brush_dab(
                         dx * dx + dz * dz < min_dist_sq
                     });
                     if !too_close {
-                        world.placed_objects.push(PlacedObject {
+                        let po = PlacedObject {
                             object_id: settings.selected_object_id.clone(),
                             x: px,
                             z: pz,
                             rotation: rng.gen_range(0..4),
                             y_offset: settings.scatter_sink,
-                        });
+                        };
+                        world.base_placed_objects.push(po.clone());
+                        world.placed_objects.push(po);
                         added = true;
                     }
                 }
@@ -460,12 +474,35 @@ pub fn apply_brush_dab(
                 }
             }
         }
-        ToolKind::PathBridge | ToolKind::ModelPlace => {
-            // Handled via click interactions in app.rs
+        ToolKind::PathBridge
+        | ToolKind::RiverSpline
+        | ToolKind::ModelPlace
+        | ToolKind::SitePad
+        | ToolKind::MassingBrush => {
+            // Handled via interactive viewport clicks, previews & spline dragging in app.rs
         }
     }
 
+    if settings.tool == ToolKind::ObjectScatter && invert {
+        let r_sq = r * r;
+        world.base_placed_objects.retain(|o| {
+            let dx = o.x - cx;
+            let dz = o.z - cz;
+            dx * dx + dz * dz > r_sq
+        });
+    }
+
     if region_modified {
+        // Mirror brushed edits cleanly into the underlying base canvas so non-destructive layers stay intact
+        for z in min_z..=max_z {
+            for x in min_x..=max_x {
+                let idx = z * world.width + x;
+                world.base_heights[idx] = world.heights[idx];
+                world.base_water_levels[idx] = world.water_levels[idx];
+                world.base_biomes[idx] = world.biomes[idx];
+                world.base_painted_blocks[idx] = world.painted_blocks[idx].clone();
+            }
+        }
         world.recompute_region(min_x, max_x, min_z, max_z);
     }
 }

@@ -487,6 +487,91 @@ impl MinecraftTextureAtlas {
                 500 + i * 13,
             );
         }
+
+        // Farmland (moist dark tilled furrows)
+        self.put_procedural_tile("farmland_moist", |x, y| {
+            let furrow = if y % 4 == 0 { -22 } else if y % 4 == 2 { 8 } else { 0 };
+            let d = (px_hash(x, y, 701) % 14) as i32 - 7 + furrow;
+            [
+                (82 + d).clamp(38, 125) as u8,
+                (52 + d).clamp(24, 92) as u8,
+                (34 + d / 2).clamp(16, 68) as u8,
+                255,
+            ]
+        });
+
+        // Golden ripe wheat stalks
+        self.put_procedural_tile("wheat", |x, y| {
+            let stalk = (x % 3 == 1) || (x % 4 == 0 && y > 3);
+            let n = px_hash(x, y, 709);
+            if stalk {
+                let d = (n % 24) as i32 - 12;
+                let tip = if y < 5 { 18 } else { 0 };
+                [
+                    (214 + d + tip).clamp(150, 248) as u8,
+                    (178 + d + tip / 2).clamp(120, 224) as u8,
+                    (58 + d / 2).clamp(28, 100) as u8,
+                    255,
+                ]
+            } else {
+                let d = (n % 16) as i32 - 8;
+                [
+                    (148 + d).clamp(90, 190) as u8,
+                    (132 + d).clamp(80, 175) as u8,
+                    (46 + d / 2).clamp(20, 80) as u8,
+                    255,
+                ]
+            }
+        });
+
+        // Meadow flower tiles (vibrant blooms over lush meadow greenery)
+        let mut put_flower = |name: &str, petal: [u8; 3], seed: usize| {
+            self.put_procedural_tile(name, |x, y| {
+                let n = px_hash(x, y, seed);
+                let cx = (x as i32 - 7).abs() + (y as i32 - 6).abs();
+                let cx2 = (x as i32 - 11).abs() + (y as i32 - 10).abs();
+                let cx3 = (x as i32 - 4).abs() + (y as i32 - 11).abs();
+                if cx <= 2 || cx2 <= 2 || cx3 <= 1 {
+                    let d = (n % 18) as i32 - 9;
+                    [
+                        (petal[0] as i32 + d).clamp(0, 255) as u8,
+                        (petal[1] as i32 + d).clamp(0, 255) as u8,
+                        (petal[2] as i32 + d).clamp(0, 255) as u8,
+                        255,
+                    ]
+                } else {
+                    let d = (n % 22) as i32 - 11;
+                    [
+                        (82 + d).clamp(40, 130) as u8,
+                        (142 + d).clamp(90, 190) as u8,
+                        (56 + d / 2).clamp(30, 95) as u8,
+                        255,
+                    ]
+                }
+            });
+        };
+        put_flower("poppy", [228, 42, 42], 719);
+        put_flower("dandelion", [246, 218, 48], 727);
+        put_flower("cornflower", [66, 118, 236], 733);
+        put_flower("oxeye_daisy", [244, 244, 236], 739);
+        put_flower("azure_bluet", [224, 236, 246], 743);
+
+        // Spruce trapdoor / timber shutter
+        self.put_procedural_tile("spruce_trapdoor", |x, y| {
+            let border = x < 2 || x > 13 || y < 2 || y > 13 || x == 7 || x == 8;
+            let iron = (x == 3 || x == 12) && (y == 3 || y == 12);
+            if iron {
+                [64, 66, 70, 255]
+            } else {
+                let d = (px_hash(x, y, 751) % 14) as i32 - 7 + if border { -18 } else { 4 };
+                [
+                    (104 + d).clamp(45, 145) as u8,
+                    (74 + d).clamp(30, 110) as u8,
+                    (42 + d / 2).clamp(18, 70) as u8,
+                    255,
+                ]
+            }
+        });
     }
 
     fn put_noise_tile(&mut self, name: &str, base: [u8; 3], amp: i32, seed: usize) {
@@ -668,14 +753,42 @@ impl MinecraftTextureAtlas {
         reg("oak_leaves", "oak_leaves", "oak_leaves", "oak_leaves", TintKind::FoliageBiome, TintKind::FoliageBiome, false);
         reg("jungle_leaves", "jungle_leaves", "jungle_leaves", "jungle_leaves", TintKind::FoliageBiome, TintKind::FoliageBiome, false);
 
-        // Fence/Wall/Slab aliases -> base material textures
+        // Fence/Wall/Slab/Stairs aliases -> base material textures
         reg("oak_fence", "oak_planks", "oak_planks", "oak_planks", TintKind::None, TintKind::None, false);
+        reg("oak_slab", "oak_planks", "oak_planks", "oak_planks", TintKind::None, TintKind::None, false);
+        reg("oak_stairs", "oak_planks", "oak_planks", "oak_planks", TintKind::None, TintKind::None, false);
         reg("spruce_fence", "spruce_planks", "spruce_planks", "spruce_planks", TintKind::None, TintKind::None, false);
         reg("spruce_slab", "spruce_planks", "spruce_planks", "spruce_planks", TintKind::None, TintKind::None, false);
+        reg("spruce_stairs", "spruce_planks", "spruce_planks", "spruce_planks", TintKind::None, TintKind::None, false);
+        reg("stripped_spruce_log", "spruce_log_top", "spruce_planks", "spruce_log_top", TintKind::None, TintKind::None, false);
         reg("stone_brick_wall", "stone_bricks", "stone_bricks", "stone_bricks", TintKind::None, TintKind::None, false);
         reg("stone_brick_slab", "stone_bricks", "stone_bricks", "stone_bricks", TintKind::None, TintKind::None, false);
+        reg("stone_brick_stairs", "stone_bricks", "stone_bricks", "stone_bricks", TintKind::None, TintKind::None, false);
         reg("deepslate_brick_wall", "deepslate_bricks", "deepslate_bricks", "deepslate_bricks", TintKind::None, TintKind::None, false);
+        reg("deepslate_brick_stairs", "deepslate_bricks", "deepslate_bricks", "deepslate_bricks", TintKind::None, TintKind::None, false);
+        reg("cobbled_deepslate_slab", "cobbled_deepslate", "cobbled_deepslate", "cobbled_deepslate", TintKind::None, TintKind::None, false);
         reg("cobblestone_slab", "cobblestone", "cobblestone", "cobblestone", TintKind::None, TintKind::None, false);
+        reg("cobblestone_stairs", "cobblestone", "cobblestone", "cobblestone", TintKind::None, TintKind::None, false);
+        reg("cobblestone_wall", "cobblestone", "cobblestone", "cobblestone", TintKind::None, TintKind::None, false);
+        reg("sandstone_stairs", "sandstone_top", "sandstone", "sandstone_top", TintKind::None, TintKind::None, false);
+        reg("dark_oak_stairs", "dark_oak_planks", "dark_oak_planks", "dark_oak_planks", TintKind::None, TintKind::None, false);
+        reg("dark_oak_slab", "dark_oak_planks", "dark_oak_planks", "dark_oak_planks", TintKind::None, TintKind::None, false);
+        reg("dark_oak_fence", "dark_oak_planks", "dark_oak_planks", "dark_oak_planks", TintKind::None, TintKind::None, false);
+        reg("deepslate_tile_stairs", "deepslate_tiles", "deepslate_tiles", "deepslate_tiles", TintKind::None, TintKind::None, false);
+        reg("deepslate_tile_slab", "deepslate_tiles", "deepslate_tiles", "deepslate_tiles", TintKind::None, TintKind::None, false);
+        reg("brick_stairs", "bricks", "bricks", "bricks", TintKind::None, TintKind::None, false);
+        reg("stripped_oak_log", "oak_log_top", "oak_planks", "oak_log_top", TintKind::None, TintKind::None, false);
+        reg("stripped_dark_oak_log", "dark_oak_log_top", "dark_oak_planks", "dark_oak_log_top", TintKind::None, TintKind::None, false);
+        reg("oak_door", "oak_planks", "spruce_trapdoor", "oak_planks", TintKind::None, TintKind::None, false);
+        reg("spruce_door", "spruce_planks", "spruce_trapdoor", "spruce_planks", TintKind::None, TintKind::None, false);
+        reg("glass_pane", "glass", "glass", "glass", TintKind::None, TintKind::None, false);
+        reg("farmland", "farmland_moist", "dirt", "dirt", TintKind::None, TintKind::None, false);
+        reg("wheat", "wheat", "wheat", "wheat", TintKind::None, TintKind::None, false);
+        reg("poppy", "poppy", "poppy", "poppy", TintKind::None, TintKind::None, false);
+        reg("dandelion", "dandelion", "dandelion", "dandelion", TintKind::None, TintKind::None, false);
+        reg("cornflower", "cornflower", "cornflower", "cornflower", TintKind::None, TintKind::None, false);
+        reg("oxeye_daisy", "oxeye_daisy", "oxeye_daisy", "oxeye_daisy", TintKind::None, TintKind::None, false);
+        reg("azure_bluet", "azure_bluet", "azure_bluet", "azure_bluet", TintKind::None, TintKind::None, false);
     }
 }
 

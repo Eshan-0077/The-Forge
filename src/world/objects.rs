@@ -37,7 +37,42 @@ impl ObjectCategory {
     }
 }
 
-/// Reusable 3D Minecraft voxel asset (from `.obj`, `.glb`, `.stl`, `.schem`, `.bo2`, or procedural preset).
+/// Categorized Grove & Prop Library grouping (FWGEN-style asset groups).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GroveCategory {
+    Oak,
+    Spruce,
+    Birch,
+    Cherry,
+    Rocks,
+    Custom,
+}
+
+impl GroveCategory {
+    pub fn all() -> &'static [Self] {
+        &[
+            Self::Oak,
+            Self::Spruce,
+            Self::Birch,
+            Self::Cherry,
+            Self::Rocks,
+            Self::Custom,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Oak => "Oak",
+            Self::Spruce => "Spruce",
+            Self::Birch => "Birch",
+            Self::Cherry => "Cherry",
+            Self::Rocks => "Rocks",
+            Self::Custom => "Custom",
+        }
+    }
+}
+
+/// Reusable 3D Minecraft voxel asset (from `.obj`, `.glb`, `.stl`, `.schem`, `.bp`, `.bo2`, or procedural preset).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VoxelObject {
     pub id: String,
@@ -48,6 +83,9 @@ pub struct VoxelObject {
     pub min_bounds: [i32; 3],
     pub max_bounds: [i32; 3],
     pub accent_color: [f32; 3],
+    /// Optional explicit grove category override (`None` = auto-detected from name & blocks).
+    #[serde(default)]
+    pub grove_tag: Option<GroveCategory>,
 }
 
 impl VoxelObject {
@@ -101,6 +139,7 @@ impl VoxelObject {
             min_bounds: min_b,
             max_bounds: max_b,
             accent_color,
+            grove_tag: None,
         }
     }
 
@@ -110,6 +149,78 @@ impl VoxelObject {
             (self.max_bounds[1] - self.min_bounds[1] + 1).max(0),
             (self.max_bounds[2] - self.min_bounds[2] + 1).max(0),
         ]
+    }
+
+    /// Total vertical height of this asset in Minecraft blocks.
+    pub fn height_blocks(&self) -> i32 {
+        self.dimensions()[1]
+    }
+
+    /// Resolve which Grove Library category this asset belongs to (respecting manual `grove_tag` override,
+    /// otherwise auto-detecting from asset name and block composition).
+    pub fn grove_category(&self) -> GroveCategory {
+        if let Some(tag) = self.grove_tag {
+            return tag;
+        }
+        if self.category == ObjectCategory::Rock {
+            return GroveCategory::Rocks;
+        }
+        if matches!(
+            self.category,
+            ObjectCategory::ImportedModel | ObjectCategory::Structure | ObjectCategory::Ruin
+        ) {
+            return GroveCategory::Custom;
+        }
+        let lower_name = format!("{} {}", self.id, self.name).to_ascii_lowercase();
+        if lower_name.contains("birch") {
+            return GroveCategory::Birch;
+        }
+        if lower_name.contains("spruce") || lower_name.contains("pine") || lower_name.contains("fir") {
+            return GroveCategory::Spruce;
+        }
+        if lower_name.contains("cherry") || lower_name.contains("sakura") {
+            return GroveCategory::Cherry;
+        }
+        if lower_name.contains("oak") {
+            return GroveCategory::Oak;
+        }
+        if lower_name.contains("rock") || lower_name.contains("boulder") || lower_name.contains("stone") {
+            return GroveCategory::Rocks;
+        }
+
+        // Fallback: inspect actual block composition for imported `.schem` / `.bp` trees!
+        let (mut oak, mut spruce, mut birch, mut cherry, mut stone) = (0usize, 0usize, 0usize, 0usize, 0usize);
+        for v in &self.voxels {
+            let b = v.block_id.as_str();
+            if b.contains("oak_log") || b.contains("oak_leaves") {
+                oak += 1;
+            } else if b.contains("spruce_log") || b.contains("spruce_leaves") {
+                spruce += 1;
+            } else if b.contains("birch_log") || b.contains("birch_leaves") {
+                birch += 1;
+            } else if b.contains("cherry_log") || b.contains("cherry_leaves") {
+                cherry += 1;
+            } else if b.contains("stone") || b.contains("andesite") || b.contains("basalt") || b.contains("deepslate") {
+                stone += 1;
+            }
+        }
+        let best = [
+            (oak, GroveCategory::Oak),
+            (spruce, GroveCategory::Spruce),
+            (birch, GroveCategory::Birch),
+            (cherry, GroveCategory::Cherry),
+        ]
+        .into_iter()
+        .max_by_key(|(c, _)| *c);
+        if let Some((cnt, cat)) = best {
+            if cnt >= 4 {
+                return cat;
+            }
+        }
+        if stone >= self.voxels.len() / 2 && !self.voxels.is_empty() {
+            return GroveCategory::Rocks;
+        }
+        GroveCategory::Custom
     }
 }
 
@@ -545,6 +656,7 @@ pub fn builtin_voxel_objects() -> Vec<VoxelObject> {
     vec![
         generate_alpine_spruce("alpine_spruce", "Alpine Spruce Pine", 101),
         generate_oak_tree("custom_oak", "Ancient Broadleaf Oak", 202),
+        generate_birch_tree("silver_birch", "Silver Birch Tree", 252),
         generate_cherry_tree("cherry_blossom", "Cherry Blossom Tree", 303),
         generate_jungle_giant("jungle_canopy", "Jungle Canopy Giant", 404),
         generate_mossy_boulder("mossy_boulder", "Mossy Granite Boulder", 505),
@@ -554,6 +666,47 @@ pub fn builtin_voxel_objects() -> Vec<VoxelObject> {
         generate_giant_mushroom("giant_mushroom", "Fantasy Giant Mushroom", 909),
         generate_amethyst_cluster("amethyst_cluster", "Amethyst Crystal Spire", 1010),
     ]
+}
+
+fn generate_birch_tree(id: &str, name: &str, seed: u64) -> VoxelObject {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let mut voxels = Vec::new();
+    let height = 11;
+    for y in -1..height {
+        voxels.push(VoxelCell {
+            x: 0,
+            y,
+            z: 0,
+            block_id: "minecraft:birch_log".into(),
+        });
+    }
+    for dy in -3..=3i32 {
+        let rad: f32 = match dy {
+            -3 => 2.2,
+            -2 | -1 => 2.9,
+            0 | 1 => 2.4,
+            2 => 1.6,
+            _ => 0.9,
+        };
+        let r = rad.ceil() as i32;
+        for dx in -r..=r {
+            for dz in -r..=r {
+                if dx == 0 && dz == 0 && dy < 1 {
+                    continue;
+                }
+                let d = ((dx * dx + dz * dz) as f32).sqrt();
+                if d <= rad + rng.gen_range(-0.25..0.25) {
+                    voxels.push(VoxelCell {
+                        x: dx,
+                        y: height - 1 + dy,
+                        z: dz,
+                        block_id: "minecraft:birch_leaves[persistent=true]".into(),
+                    });
+                }
+            }
+        }
+    }
+    VoxelObject::from_voxels(id, name, ObjectCategory::Tree, "Built-in", voxels)
 }
 
 fn generate_alpine_spruce(id: &str, name: &str, seed: u64) -> VoxelObject {

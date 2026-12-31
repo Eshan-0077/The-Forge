@@ -5,13 +5,21 @@ use crate::world::biomes::builtin_biomes;
 use crate::world::blocks::{block_color, builtin_blocks};
 use crate::world::erosion::{apply_hydraulic_erosion, apply_thermal_erosion, ErosionParams};
 use crate::world::generators::{generate_heightfield, TerrainPreset};
+use crate::world::groves::GroveScatterParams;
+use crate::world::landforms::{GeologicalLandformsParams, PadShape};
+use crate::world::layers::{AutoPolishParams, LayerKind};
+use crate::world::massing::{convert_massing_to_voxel_object, BuildingStyle};
 use crate::world::material_rules::{MaterialRule, WeightedBlock};
+use crate::world::objects::GroveCategory;
+use crate::world::paths::{builtin_path_palettes, BridgeStyle};
+use crate::world::terraces::ContourFieldsParams;
 use crate::world::terrain::{TerrainWorld, ViewportOverlay, WeatherMode};
 use egui::{Color32, RichText, Ui};
 use glam::Vec3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InspectorTab {
+    Layers,
     SceneObject,
     AutoTexture,
     WorldAndOcean,
@@ -36,7 +44,7 @@ pub struct InspectorState {
 impl Default for InspectorState {
     fn default() -> Self {
         Self {
-            tab: InspectorTab::SceneObject,
+            tab: InspectorTab::Layers,
             gen_preset: TerrainPreset::FlatGrassY64,
             gen_size: 256,
             gen_seed: 42,
@@ -80,7 +88,7 @@ pub fn draw_inspector_panel(
                     if world.scene_objects.is_empty() {
                         ui.label(
                             RichText::new(
-                                "No 3D models in scene yet. Use '3D Model / Select' or 'Assets' to place .obj / .glb / .schem models.",
+                                "No 3D models in scene yet. Use '3D Model / Select' or 'Asset Library' to place .obj / .glb / .schem models.",
                             )
                             .small()
                             .weak(),
@@ -145,6 +153,11 @@ pub fn draw_inspector_panel(
 
     ui.add_space(6.0);
     ui.horizontal(|ui| {
+        ui.selectable_value(
+            &mut state.tab,
+            InspectorTab::Layers,
+            format!("Layers ({})", world.layers.len()),
+        );
         ui.selectable_value(&mut state.tab, InspectorTab::SceneObject, "Object");
         ui.selectable_value(&mut state.tab, InspectorTab::AutoTexture, "Rules");
         ui.selectable_value(&mut state.tab, InspectorTab::WorldAndOcean, "World");
@@ -153,6 +166,7 @@ pub fn draw_inspector_panel(
     ui.separator();
 
     egui::ScrollArea::vertical().show(ui, |ui| match state.tab {
+        InspectorTab::Layers => draw_layers_tab(ui, world, status_toast),
         InspectorTab::SceneObject => {
             draw_scene_object_tab(ui, state, world, brush, status_toast)
         }
@@ -164,6 +178,553 @@ pub fn draw_inspector_panel(
             draw_view_textures_tab(ui, state, world, camera, atlas, status_toast)
         }
     });
+}
+
+fn draw_layers_tab(ui: &mut Ui, world: &mut TerrainWorld, status_toast: &mut String) {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("World Layer Stack")
+                .strong()
+                .color(Color32::from_rgb(130, 235, 165)),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .add_enabled(!world.layers.is_empty(), egui::Button::new("Flatten"))
+                .on_hover_text("Bake all enabled layers permanently into the base terrain")
+                .clicked()
+            {
+                world.flatten_layers_into_base();
+                *status_toast = "Flattened all layers into base terrain".into();
+            }
+        });
+    });
+
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .small_button(RichText::new("+ Fields & Terraces").color(Color32::from_rgb(245, 215, 105)))
+            .on_hover_text("Add contour-following Rice Terraces, Wheat Fields, and Wildflowers")
+            .clicked()
+        {
+            let seed = rand::random::<u64>() % 100_000 + 1;
+            let n = world.layers.len() + 1;
+            world.add_layer(
+                format!("Fields & Terraces #{n}"),
+                LayerKind::ContourFields(ContourFieldsParams::default()),
+                seed,
+            );
+            *status_toast = "Added non-destructive Contour Fields & Terraces layer".into();
+        }
+        if ui
+            .small_button(RichText::new("+ 3D Landforms").color(Color32::from_rgb(215, 165, 255)))
+            .on_hover_text("Add 3D SDF Outcrops, Monoliths, Overhanging Cliffs & Natural Arches")
+            .clicked()
+        {
+            let seed = rand::random::<u64>() % 100_000 + 1;
+            let n = world.layers.len() + 1;
+            world.add_layer(
+                format!("3D Landforms #{n}"),
+                LayerKind::GeologicalLandforms(GeologicalLandformsParams::default()),
+                seed,
+            );
+            *status_toast = "Added 3D SDF Geological Landforms layer".into();
+        }
+        if ui
+            .small_button(RichText::new("+ Grove Scatter").color(Color32::from_rgb(130, 235, 130)))
+            .on_hover_text("Add a procedural woodland/prop grove layer from your Asset & Grove Library")
+            .clicked()
+        {
+            let seed = rand::random::<u64>() % 100_000 + 1;
+            let n = world.layers.len() + 1;
+            world.add_layer(
+                format!("Oak Grove #{n}"),
+                LayerKind::GroveScatter(GroveScatterParams::default()),
+                seed,
+            );
+            *status_toast = "Added non-destructive Grove Scatter layer".into();
+        }
+        if ui
+            .small_button(RichText::new("+ Auto-Polish").color(Color32::from_rgb(140, 220, 255)))
+            .on_hover_text("Add spike smoothing + natural rock & biome foliage scatter")
+            .clicked()
+        {
+            let seed = rand::random::<u64>() % 100_000 + 1;
+            let n = world.layers.len() + 1;
+            world.add_layer(
+                format!("Auto-Polish #{n}"),
+                LayerKind::AutoPolish(AutoPolishParams::default()),
+                seed,
+            );
+            *status_toast = "Added non-destructive Auto-Polish layer".into();
+        }
+    });
+
+    ui.label(
+        RichText::new("Toggle, reorder, or tune parametric layers non-destructively.")
+            .small()
+            .weak(),
+    );
+    ui.add_space(4.0);
+
+    if world.layers.is_empty() {
+        egui::Frame::group(ui.style())
+            .fill(Color32::from_rgb(18, 22, 29))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(
+                        "No layers yet. Add parametric layers above, or place a Spline River, Path, or Site Pad from the left toolbar.",
+                    )
+                    .small()
+                    .weak(),
+                );
+            });
+        return;
+    }
+
+    let mut toggle_uid: Option<u64> = None;
+    let mut select_uid: Option<u64> = None;
+    let mut delete_uid: Option<u64> = None;
+    let mut swap_pair: Option<(usize, usize)> = None;
+    let layer_count = world.layers.len();
+
+    egui::Frame::group(ui.style())
+        .fill(Color32::from_rgb(16, 19, 25))
+        .show(ui, |ui| {
+            for (i, layer) in world.layers.iter().enumerate() {
+                let selected = world.selected_layer_uid == Some(layer.uid);
+                ui.horizontal(|ui| {
+                    let eye = if layer.enabled { "👁" } else { "○" };
+                    if ui.small_button(eye).on_hover_text("Toggle visibility").clicked() {
+                        toggle_uid = Some(layer.uid);
+                    }
+                    let badge_col = match layer.kind {
+                        LayerKind::SplineRiver(_) => Color32::from_rgb(90, 190, 255),
+                        LayerKind::SplinePath(_) => Color32::from_rgb(245, 200, 110),
+                        LayerKind::AutoPolish(_) => Color32::from_rgb(135, 235, 165),
+                        LayerKind::ContourFields(_) => Color32::from_rgb(245, 225, 100),
+                        LayerKind::GeologicalLandforms(_) => Color32::from_rgb(210, 160, 255),
+                        LayerKind::SitePad(_) => Color32::from_rgb(100, 240, 200),
+                        LayerKind::GroveScatter(_) => Color32::from_rgb(125, 235, 130),
+                        LayerKind::ArchitecturalMassing(_) => Color32::from_rgb(255, 170, 110),
+                    };
+                    ui.label(
+                        RichText::new(format!("[{}]", layer.kind.category_badge()))
+                            .small()
+                            .color(badge_col),
+                    );
+                    if ui.selectable_label(selected, &layer.name).clicked() {
+                        select_uid = Some(layer.uid);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("×").on_hover_text("Remove layer").clicked() {
+                            delete_uid = Some(layer.uid);
+                        }
+                        if i + 1 < layer_count && ui.small_button("v").on_hover_text("Move down").clicked() {
+                            swap_pair = Some((i, i + 1));
+                        }
+                        if i > 0 && ui.small_button("^").on_hover_text("Move up").clicked() {
+                            swap_pair = Some((i, i - 1));
+                        }
+                    });
+                });
+            }
+        });
+
+    if let Some(uid) = select_uid {
+        world.selected_layer_uid = Some(uid);
+    }
+    if let Some(uid) = toggle_uid {
+        world.toggle_layer(uid);
+        *status_toast = "Toggled layer visibility".into();
+    }
+    if let Some((a, b)) = swap_pair {
+        world.swap_layers(a, b);
+    }
+    if let Some(uid) = delete_uid {
+        world.remove_layer(uid);
+        *status_toast = "Removed layer".into();
+        return;
+    }
+
+    // Selected layer live parametric controls
+    let Some(sel_uid) = world.selected_layer_uid else {
+        return;
+    };
+    let Some(sel_idx) = world.layers.iter().position(|l| l.uid == sel_uid) else {
+        return;
+    };
+
+    ui.add_space(6.0);
+    let mut needs_recompose = false;
+    let mut convert_massing_uid: Option<u64> = None;
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        let layer = &mut world.layers[sel_idx];
+        ui.label(RichText::new("Layer Settings").strong());
+        ui.horizontal(|ui| {
+            ui.label("Name:");
+            ui.text_edit_singleline(&mut layer.name);
+        });
+        needs_recompose |= ui
+            .add(egui::Slider::new(&mut layer.strength, 0.0..=1.0).text("Strength"))
+            .changed();
+
+        match &mut layer.kind {
+            LayerKind::SplineRiver(params) => {
+                ui.label(
+                    RichText::new(format!(
+                        "River Spline ({} control points)",
+                        params.spline.len()
+                    ))
+                    .small()
+                    .weak(),
+                );
+                needs_recompose |= ui
+                    .add(egui::Slider::new(&mut params.width, 3.0..=28.0).text("Width"))
+                    .changed();
+                needs_recompose |= ui
+                    .add(egui::Slider::new(&mut params.depth, 2.0..=18.0).text("Depth"))
+                    .changed();
+                needs_recompose |= ui
+                    .add(egui::Slider::new(&mut params.bank_feather, 2.0..=22.0).text("Bank Feather"))
+                    .changed();
+                needs_recompose |= ui
+                    .add(egui::Slider::new(&mut params.water_recess, 0.0..=4.0).text("Water Recess"))
+                    .changed();
+            }
+            LayerKind::SplinePath(draft) => {
+                let palettes = builtin_path_palettes();
+                let cur_pal = palettes
+                    .get(draft.palette_idx)
+                    .unwrap_or(&palettes[0]);
+                egui::ComboBox::from_id_salt(format!("layer_path_pal_{sel_uid}"))
+                    .selected_text(cur_pal.name)
+                    .show_ui(ui, |ui| {
+                        for (pi, p) in palettes.iter().enumerate() {
+                            if ui.selectable_value(&mut draft.palette_idx, pi, p.name).changed() {
+                                needs_recompose = true;
+                            }
+                        }
+                    });
+                egui::ComboBox::from_id_salt(format!("layer_path_bridge_{sel_uid}"))
+                    .selected_text(draft.bridge_style.label())
+                    .show_ui(ui, |ui| {
+                        for &bs in BridgeStyle::all() {
+                            if ui.selectable_value(&mut draft.bridge_style, bs, bs.label()).changed() {
+                                needs_recompose = true;
+                            }
+                        }
+                    });
+                needs_recompose |= ui
+                    .add(egui::Slider::new(&mut draft.width, 1..=9).text("Width"))
+                    .changed();
+                needs_recompose |= ui
+                    .checkbox(&mut draft.auto_switchbacks, "Auto-Wind Steep Slopes")
+                    .changed();
+                needs_recompose |= ui
+                    .checkbox(&mut draft.avoid_obstacles, "Avoid Cliffs & Trees")
+                    .changed();
+                needs_recompose |= ui
+                    .checkbox(&mut draft.use_stairs_and_slabs, "Stairs & Slabs on Slopes")
+                    .changed();
+                needs_recompose |= ui
+                    .checkbox(&mut draft.auto_bridges, "Auto-Generate Bridges")
+                    .changed();
+                if draft.auto_bridges {
+                    needs_recompose |= ui
+                        .add(
+                            egui::Slider::new(&mut draft.bridge_arch_height, 1.0..=10.0)
+                                .text("Bridge Arch"),
+                        )
+                        .changed();
+                }
+                needs_recompose |= ui
+                    .checkbox(&mut draft.add_railings, "Parapets & Railings")
+                    .changed();
+                ui.horizontal(|ui| {
+                    needs_recompose |= ui
+                        .checkbox(&mut draft.add_props, "Roadside Props")
+                        .changed();
+                    if ui
+                        .small_button("Shuffle")
+                        .on_hover_text("Re-roll roadside lanterns, bushes, rocks & edge weathering")
+                        .clicked()
+                    {
+                        draft.prop_seed = draft.prop_seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        needs_recompose = true;
+                    }
+                });
+            }
+            LayerKind::AutoPolish(params) => {
+                needs_recompose |= ui
+                    .add(
+                        egui::Slider::new(&mut params.smooth_strength, 0.0..=1.0)
+                            .text("Smooth Artifacts"),
+                    )
+                    .changed();
+                needs_recompose |= ui
+                    .add(
+                        egui::Slider::new(&mut params.rock_density, 0.0..=1.0)
+                            .text("Natural Rocks"),
+                    )
+                    .changed();
+                needs_recompose |= ui
+                    .add(
+                        egui::Slider::new(&mut params.foliage_density, 0.0..=1.0)
+                            .text("Biome Foliage"),
+                    )
+                    .changed();
+                if ui.small_button("Shuffle Scatter Seed").clicked() {
+                    layer.seed = layer.seed.wrapping_mul(6364136223846793005).wrapping_add(17);
+                    needs_recompose = true;
+                }
+            }
+            LayerKind::ContourFields(params) => {
+                needs_recompose |= ui
+                    .add(
+                        egui::Slider::new(&mut params.rice_terraces_pct, 0.0..=100.0)
+                            .text("Rice Terraces %"),
+                    )
+                    .changed();
+                needs_recompose |= ui
+                    .add(
+                        egui::Slider::new(&mut params.wheat_fields_pct, 0.0..=100.0)
+                            .text("Wheat Fields %"),
+                    )
+                    .changed();
+                needs_recompose |= ui
+                    .add(
+                        egui::Slider::new(&mut params.flowers_pct, 0.0..=100.0)
+                            .text("Flowers %"),
+                    )
+                    .changed();
+                needs_recompose |= ui
+                    .add(
+                        egui::Slider::new(&mut params.step_height, 1.0..=4.0)
+                            .text("Terrace Step"),
+                    )
+                    .changed();
+                ui.horizontal(|ui| {
+                    ui.label("Alt Y:");
+                    needs_recompose |= ui
+                        .add(egui::DragValue::new(&mut params.min_altitude).range(0.0..=260.0))
+                        .changed();
+                    ui.label("..");
+                    needs_recompose |= ui
+                        .add(egui::DragValue::new(&mut params.max_altitude).range(10.0..=300.0))
+                        .changed();
+                });
+                if ui.small_button("Shuffle Pattern Seed").clicked() {
+                    layer.seed = layer.seed.wrapping_mul(6364136223846793005).wrapping_add(31);
+                    needs_recompose = true;
+                }
+            }
+            LayerKind::GeologicalLandforms(params) => {
+                needs_recompose |= ui
+                    .add(egui::Slider::new(&mut params.outcrops, 0.0..=1.0).text("Outcrops"))
+                    .changed();
+                needs_recompose |= ui
+                    .add(egui::Slider::new(&mut params.monoliths, 0.0..=1.0).text("Monoliths"))
+                    .changed();
+                needs_recompose |= ui
+                    .add(
+                        egui::Slider::new(&mut params.overhanging_cliffs, 0.0..=1.0)
+                            .text("Overhanging Cliffs"),
+                    )
+                    .changed();
+                needs_recompose |= ui
+                    .add(
+                        egui::Slider::new(&mut params.natural_arches, 0.0..=1.0)
+                            .text("Natural Arches"),
+                    )
+                    .changed();
+                needs_recompose |= ui
+                    .add(egui::Slider::new(&mut params.scale, 0.5..=2.0).text("Feature Scale"))
+                    .changed();
+                if ui.small_button("Shuffle Landforms Seed").clicked() {
+                    layer.seed = layer.seed.wrapping_mul(6364136223846793005).wrapping_add(97);
+                    needs_recompose = true;
+                }
+            }
+            LayerKind::SitePad(params) => {
+                ui.horizontal(|ui| {
+                    for &sh in PadShape::all() {
+                        if ui.selectable_value(&mut params.shape, sh, sh.label()).changed() {
+                            needs_recompose = true;
+                        }
+                    }
+                });
+                needs_recompose |= ui
+                    .add(egui::Slider::new(&mut params.radius, 4.0..=64.0).text("Radius"))
+                    .changed();
+                needs_recompose |= ui
+                    .add(egui::Slider::new(&mut params.feather, 2.0..=36.0).text("Edge Feather"))
+                    .changed();
+                needs_recompose |= ui
+                    .checkbox(&mut params.auto_y, "Auto-Y Local Elevation")
+                    .changed();
+                if !params.auto_y {
+                    needs_recompose |= ui
+                        .add(egui::Slider::new(&mut params.target_y, -32.0..=260.0).text("Target Y"))
+                        .changed();
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Center:");
+                    needs_recompose |= ui
+                        .add(egui::DragValue::new(&mut params.center_x).speed(1.0))
+                        .changed();
+                    needs_recompose |= ui
+                        .add(egui::DragValue::new(&mut params.center_z).speed(1.0))
+                        .changed();
+                });
+                let surf_label = params
+                    .surface_block
+                    .as_deref()
+                    .map(|b| b.trim_start_matches("minecraft:"))
+                    .unwrap_or("Natural Auto-Texture");
+                egui::ComboBox::from_id_salt(format!("pad_surf_{sel_uid}"))
+                    .selected_text(surf_label)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(params.surface_block.is_none(), "Natural Auto-Texture")
+                            .clicked()
+                        {
+                            params.surface_block = None;
+                            needs_recompose = true;
+                        }
+                        for &bid in &[
+                            "minecraft:grass_block",
+                            "minecraft:dirt_path",
+                            "minecraft:cobblestone",
+                            "minecraft:stone_bricks",
+                            "minecraft:gravel",
+                            "minecraft:sand",
+                        ] {
+                            let sel = params.surface_block.as_deref() == Some(bid);
+                            if ui
+                                .selectable_label(sel, bid.trim_start_matches("minecraft:"))
+                                .clicked()
+                            {
+                                params.surface_block = Some(bid.to_string());
+                                needs_recompose = true;
+                            }
+                        }
+                    });
+            }
+            LayerKind::GroveScatter(params) => {
+                egui::ComboBox::from_id_salt(format!("grove_layer_cat_{sel_uid}"))
+                    .selected_text(params.category.label())
+                    .show_ui(ui, |ui| {
+                        for &c in GroveCategory::all() {
+                            if ui.selectable_value(&mut params.category, c, c.label()).changed() {
+                                params.asset_ids.clear();
+                                needs_recompose = true;
+                            }
+                        }
+                    });
+                needs_recompose |= ui
+                    .add(egui::Slider::new(&mut params.density, 0.05..=1.0).text("Grove Density"))
+                    .changed();
+                needs_recompose |= ui
+                    .add(egui::Slider::new(&mut params.min_spacing, 3.0..=28.0).text("Min Spacing"))
+                    .changed();
+                needs_recompose |= ui
+                    .add(egui::Slider::new(&mut params.max_slope, 5.0..=60.0).text("Max Slope °"))
+                    .changed();
+                needs_recompose |= ui
+                    .add(
+                        egui::Slider::new(&mut params.cluster_patchiness, 0.0..=1.0)
+                            .text("Woodland Clustering"),
+                    )
+                    .changed();
+                ui.horizontal(|ui| {
+                    ui.label("Alt Y:");
+                    needs_recompose |= ui
+                        .add(egui::DragValue::new(&mut params.min_altitude).range(0.0..=260.0))
+                        .changed();
+                    ui.label("..");
+                    needs_recompose |= ui
+                        .add(egui::DragValue::new(&mut params.max_altitude).range(10.0..=300.0))
+                        .changed();
+                });
+                if ui.small_button("Shuffle Grove Seed").clicked() {
+                    layer.seed = layer.seed.wrapping_mul(6364136223846793005).wrapping_add(113);
+                    needs_recompose = true;
+                }
+            }
+            LayerKind::ArchitecturalMassing(params) => {
+                ui.label(
+                    RichText::new(format!("{} coarse volume(s)", params.volumes.len()))
+                        .small()
+                        .weak(),
+                );
+                egui::ComboBox::from_id_salt(format!("massing_style_{sel_uid}"))
+                    .selected_text(params.style.label())
+                    .show_ui(ui, |ui| {
+                        for &st in BuildingStyle::all() {
+                            if ui.selectable_value(&mut params.style, st, st.label()).changed() {
+                                needs_recompose = true;
+                            }
+                        }
+                    });
+                needs_recompose |= ui
+                    .checkbox(&mut params.auto_roof, "Auto-Generate Pitched Roofs")
+                    .changed();
+                needs_recompose |= ui
+                    .checkbox(&mut params.roof_overhang, "Overhanging Roof Eaves")
+                    .changed();
+                needs_recompose |= ui
+                    .checkbox(&mut params.add_window_details, "Window Shutters & Sills")
+                    .changed();
+                needs_recompose |= ui
+                    .checkbox(&mut params.add_chimney_and_lanterns, "Chimney & Lanterns")
+                    .changed();
+                ui.horizontal(|ui| {
+                    if ui.small_button("Shuffle Weathering").clicked() {
+                        layer.seed = layer.seed.wrapping_mul(6364136223846793005).wrapping_add(59);
+                        needs_recompose = true;
+                    }
+                    if ui
+                        .small_button(
+                            RichText::new("Convert to Editable 3D Object")
+                                .color(Color32::from_rgb(245, 200, 110)),
+                        )
+                        .on_hover_text("Turn this building into a Blender-style Scene Object for G/R/S transforms & Tab Edit Mode")
+                        .clicked()
+                    {
+                        convert_massing_uid = Some(sel_uid);
+                    }
+                });
+            }
+        }
+    });
+
+    if let Some(uid) = convert_massing_uid {
+        if let Some(pos_idx) = world.layers.iter().position(|l| l.uid == uid) {
+            let layer_clone = world.layers[pos_idx].clone();
+            if let LayerKind::ArchitecturalMassing(ref mparams) = layer_clone.kind {
+                let asset_id = format!("massing_build_{uid}");
+                if let Some((obj, anchor)) = convert_massing_to_voxel_object(
+                    world,
+                    mparams,
+                    asset_id,
+                    layer_clone.name.clone(),
+                    layer_clone.seed,
+                ) {
+                    let reg_id = world.register_object(obj);
+                    world.remove_layer(uid);
+                    world.spawn_scene_object(&reg_id, Vec3::from_array(anchor));
+                    *status_toast = format!(
+                        "Converted '{}' into an Editable 3D Scene Object — press Tab to edit blocks!",
+                        layer_clone.name
+                    );
+                    return;
+                }
+            }
+        }
+    }
+
+    if needs_recompose {
+        world.recompose_layers();
+    }
 }
 
 fn draw_scene_object_tab(
@@ -576,21 +1137,18 @@ fn draw_world_ocean_tab(
             )
             .changed()
         {
-            if !world.auto_ocean {
-                world.water_levels.fill(-64.0);
-            } else {
-                world.water_levels.fill(world.sea_level);
-            }
-            world.recompute_resolved_blocks_all();
+            let lvl = if world.auto_ocean { world.sea_level } else { -64.0 };
+            world.base_water_levels.fill(lvl);
+            world.recompose_layers();
         }
         if ui
             .add(egui::Slider::new(&mut world.sea_level, -32.0..=160.0).text("Sea Level Y"))
             .changed()
         {
             if world.auto_ocean {
-                world.water_levels.fill(world.sea_level);
+                world.base_water_levels.fill(world.sea_level);
             }
-            world.recompute_resolved_blocks_all();
+            world.recompose_layers();
         }
     });
 
@@ -623,6 +1181,7 @@ fn draw_world_ocean_tab(
         {
             let auto_ocean = world.auto_ocean;
             let sea = world.sea_level;
+            let rec_biome = state.gen_preset.recommended_biome();
             if state.gen_size != world.width || state.gen_size != world.depth {
                 *world = TerrainWorld::new_configured(
                     state.gen_size,
@@ -631,19 +1190,21 @@ fn draw_world_ocean_tab(
                     state.gen_seed,
                     sea,
                     auto_ocean,
-                    0,
+                    rec_biome,
                 );
                 camera.set_perspective_preset(world.width, world.depth);
             } else {
                 world.push_undo_snapshot();
-                world.heights =
+                world.base_heights =
                     generate_heightfield(world.width, world.depth, state.gen_preset, state.gen_seed);
-                world.water_levels.fill(if auto_ocean { sea } else { -64.0 });
-                world.painted_blocks.fill(None);
-                world.voxel_edits.clear();
-                world.placed_objects.clear();
-                world.objects_revision += 1;
-                world.recompute_all_cached();
+                world
+                    .base_water_levels
+                    .fill(if auto_ocean { sea } else { -64.0 });
+                world.base_biomes.fill(rec_biome);
+                world.base_painted_blocks.fill(None);
+                world.base_voxel_edits.clear();
+                world.base_placed_objects.clear();
+                world.recompose_layers();
             }
             *status_toast = format!("Generated {} ({}×{})", state.gen_preset.label(), world.width, world.depth);
         }
@@ -660,22 +1221,22 @@ fn draw_world_ocean_tab(
                 seed: rand::random(),
                 ..Default::default()
             };
-            apply_hydraulic_erosion(&mut world.heights, world.width, world.depth, params, None);
-            world.recompute_all_cached();
+            apply_hydraulic_erosion(&mut world.base_heights, world.width, world.depth, params, None);
+            world.recompose_layers();
             *status_toast = format!("Simulated {} hydraulic droplets", state.hydraulic_droplets);
         }
         ui.add(egui::Slider::new(&mut state.thermal_iterations, 2..=30).text("Thermal Passes"));
         if ui.button("Run Thermal Erosion").clicked() {
             world.push_undo_snapshot();
             apply_thermal_erosion(
-                &mut world.heights,
+                &mut world.base_heights,
                 world.width,
                 world.depth,
                 state.thermal_iterations,
                 0.85,
                 0.32,
             );
-            world.recompute_all_cached();
+            world.recompose_layers();
             *status_toast = format!("Applied {} thermal erosion passes", state.thermal_iterations);
         }
     });
@@ -683,26 +1244,26 @@ fn draw_world_ocean_tab(
     ui.add_space(6.0);
     ui.group(|ui| {
         ui.label(RichText::new("Cleanup").strong());
-        if ui.button("Clear Paths & 3D Voxel Edits").clicked() {
+        if ui.button("Clear Base Voxel Edits").clicked() {
             world.push_undo_snapshot();
-            world.voxel_edits.clear();
-            world.mark_all_dirty();
-            *status_toast = "Cleared 3D voxel edits & bridges".into();
+            world.base_voxel_edits.clear();
+            world.recompose_layers();
+            *status_toast = "Cleared base 3D voxel edits".into();
         }
         if ui.button("Reset Painted Blocks").clicked() {
             world.push_undo_snapshot();
-            world.painted_blocks.fill(None);
-            world.recompute_resolved_blocks_all();
+            world.base_painted_blocks.fill(None);
+            world.recompose_layers();
             *status_toast = "Restored rule-based auto-texturing".into();
         }
         if ui
-            .button(format!("Clear Scattered Props ({})", world.placed_objects.len()))
+            .button(format!("Clear Base Props ({})", world.base_placed_objects.len()))
             .clicked()
         {
             world.push_undo_snapshot();
-            world.placed_objects.clear();
-            world.objects_revision += 1;
-            *status_toast = "Cleared scattered props".into();
+            world.base_placed_objects.clear();
+            world.recompose_layers();
+            *status_toast = "Cleared base scattered props".into();
         }
     });
 }
