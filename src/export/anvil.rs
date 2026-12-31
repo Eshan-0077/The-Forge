@@ -151,23 +151,28 @@ fn block_state_to_nbt(raw: &str) -> NbtTag {
 }
 
 /// Multithreaded Minecraft Java Edition 1.20.4 / 1.21+ Anvil world exporter.
-/// Writes a playable world directory (with `level.dat` and `region/r.*.mca`) or `.zip` archive.
+/// Streams one 32×32-chunk `.mca` region at a time so huge worlds up to 32,768×32,768 blocks
+/// export with constant low memory usage.
 pub fn export_anvil_world(
     world: &TerrainWorld,
     destination: &Path,
     opts: &ExportOptions,
 ) -> Result<ExportReport, String> {
     let start = std::time::Instant::now();
+    let scale = world.world_scale.max(1);
+    let total_w = world.world_block_width();
+    let total_d = world.world_block_depth();
 
     // 1. Pre-index 3D voxel edits (paths, bridges), scattered objects, and Blender SceneObjects per chunk
     let mut chunk_voxels: HashMap<(i32, i32), Vec<(usize, i32, usize, String)>> = HashMap::new();
+    let mut scaled_grid_edits: HashMap<(usize, usize), Vec<(i32, &str)>> = HashMap::new();
     let mut placed_voxel_count = 0usize;
 
     let mut push_voxel = |wx: i32, wy: i32, wz: i32, bid: String| {
         if wx < 0
-            || wx >= world.width as i32
+            || wx >= total_w as i32
             || wz < 0
-            || wz >= world.depth as i32
+            || wz >= total_d as i32
             || wy < world.min_y
             || wy >= world.max_y
         {
@@ -181,18 +186,43 @@ pub fn export_anvil_world(
         placed_voxel_count += 1;
     };
 
-    for (&(wx, wy, wz), bid) in &world.voxel_edits {
-        push_voxel(wx, wy, wz, bid.clone());
+    let mut scaled_edit_voxels = 0usize;
+    if scale == 1 {
+        for (&(wx, wy, wz), bid) in &world.voxel_edits {
+            push_voxel(wx, wy, wz, bid.clone());
+        }
+    } else {
+        for (&(gx, wy, gz), bid) in &world.voxel_edits {
+            if gx >= 0
+                && gx < world.width as i32
+                && gz >= 0
+                && gz < world.depth as i32
+                && wy >= world.min_y
+                && wy < world.max_y
+            {
+                scaled_grid_edits
+                    .entry((gx as usize, gz as usize))
+                    .or_default()
+                    .push((wy, bid.as_str()));
+                scaled_edit_voxels += scale * scale;
+            }
+        }
     }
 
     for inst in &world.placed_objects {
         if let Some(obj) = world.objects.get(&inst.object_id) {
-            let base_x = inst.x.round() as i32;
-            let base_z = inst.z.round() as i32;
-            let base_y = world.sample_height_bilinear(inst.x, inst.z).round() as i32 + inst.y_offset + 1;
+            let base_x = (inst.x * scale as f32).round() as i32;
+            let base_z = (inst.z * scale as f32).round() as i32;
+            let base_y =
+                world.sample_height_bilinear(inst.x, inst.z).round() as i32 + inst.y_offset + 1;
             for cell in &obj.voxels {
                 let (rx, rz) = inst.rotate_xz(cell.x, cell.z);
-                push_voxel(base_x + rx, base_y + cell.y, base_z + rz, cell.block_id.clone());
+                push_voxel(
+                    base_x + rx,
+                    base_y + cell.y,
+                    base_z + rz,
+                    cell.block_id.clone(),
+                );
             }
         }
     }
@@ -201,70 +231,89 @@ pub fn export_anvil_world(
         if !sobj.visible {
             continue;
         }
+        let shift_x = if scale == 1 {
+            0
+        } else {
+            (sobj.position[0] * (scale as f32 - 1.0)).round() as i32
+        };
+        let shift_z = if scale == 1 {
+            0
+        } else {
+            (sobj.position[2] * (scale as f32 - 1.0)).round() as i32
+        };
         for (wx, wy, wz, bid) in sobj.resolve_world_voxels(&world.objects) {
-            push_voxel(wx, wy, wz, bid);
+            push_voxel(wx + shift_x, wy, wz + shift_z, bid);
         }
     }
+    drop(push_voxel);
+    placed_voxel_count += scaled_edit_voxels;
 
-    // 2. Enumerate chunks covering the sculpted terrain
-    let chunks_x = (world.width + 15) / 16;
-    let chunks_z = (world.depth + 15) / 16;
-    let mut chunk_coords = Vec::with_capacity(chunks_x * chunks_z);
-    for cz in 0..chunks_z as i32 {
-        for cx in 0..chunks_x as i32 {
-            chunk_coords.push((cx, cz));
-        }
-    }
-
-    // 3. Build & Zlib-compress all chunks in parallel using Rayon!
-    let encoded_chunks: Result<Vec<((i32, i32), Vec<u8>)>, String> = chunk_coords
-        .par_iter()
-        .map(|&(cx, cz)| {
-            let overlays = chunk_voxels.get(&(cx, cz)).map(|v| v.as_slice());
-            let chunk_nbt = build_chunk_nbt(world, cx, cz, opts, overlays);
-            let compressed = write_nbt_zlib("", &chunk_nbt)?;
-            Ok(((cx, cz), compressed))
-        })
-        .collect();
-    let encoded_chunks = encoded_chunks?;
-
-    // 4. Group chunks into 32x32 `.mca` regions
-    let mut regions: BTreeMap<(i32, i32), Vec<((i32, i32), Vec<u8>)>> = BTreeMap::new();
-    for (coord, payload) in encoded_chunks {
-        let rx = coord.0.div_euclid(32);
-        let rz = coord.1.div_euclid(32);
-        regions.entry((rx, rz)).or_default().push((coord, payload));
-    }
+    // 2. Compute chunk and 32×32 region counts across full exported block dimensions
+    let chunks_x = (total_w + 15) / 16;
+    let chunks_z = (total_d + 15) / 16;
+    let regions_x = (chunks_x + 31) / 32;
+    let regions_z = (chunks_z + 31) / 32;
+    let chunks_written = chunks_x * chunks_z;
+    let regions_written = regions_x * regions_z;
 
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as u32)
         .unwrap_or(0);
 
-    let region_files: Result<Vec<(String, Vec<u8>)>, String> = regions
-        .into_par_iter()
-        .map(|((rx, rz), chunks)| {
-            let bytes = pack_region_mca(&chunks, now_secs)?;
-            Ok((format!("region/r.{rx}.{rz}.mca"), bytes))
-        })
-        .collect();
-    let region_files = region_files?;
-
-    // 5. Build `level.dat`
-    let spawn_x = (world.width / 2) as i32;
-    let spawn_z = (world.depth / 2) as i32;
-    let spawn_y = (world
-        .height_at(spawn_x as usize, spawn_z as usize)
-        .max(world.sea_level)
-        .ceil() as i32)
-        + 2;
+    // 3. Build `level.dat`
+    let spawn_x = (total_w / 2) as i32;
+    let spawn_z = (total_d / 2) as i32;
+    let spawn_y = if scale == 1 {
+        (world
+            .height_at(spawn_x as usize, spawn_z as usize)
+            .max(world.sea_level)
+            .ceil() as i32)
+            + 2
+    } else {
+        (world
+            .sample_height_bilinear(spawn_x as f32 / scale as f32, spawn_z as f32 / scale as f32)
+            .max(world.sea_level)
+            .ceil() as i32)
+            + 2
+    };
     let level_dat_nbt = build_level_dat(opts, spawn_x, spawn_y, spawn_z, world.sea_level as i32);
     let level_dat_bytes = write_nbt_gzip("", &level_dat_nbt)?;
 
-    // 6. Write to ZIP or world folder
-    let regions_written = region_files.len();
-    let chunks_written = chunk_coords.len();
+    let scaled_edits_ref = if scale > 1 && !scaled_grid_edits.is_empty() {
+        Some(&scaled_grid_edits)
+    } else {
+        None
+    };
 
+    // Helper to build & pack one 32×32-chunk `.mca` region in parallel using Rayon
+    let build_region = |rx: i32, rz: i32| -> Result<Vec<u8>, String> {
+        let cx_start = rx * 32;
+        let cx_end = ((rx + 1) * 32).min(chunks_x as i32);
+        let cz_start = rz * 32;
+        let cz_end = ((rz + 1) * 32).min(chunks_z as i32);
+        let mut region_coords =
+            Vec::with_capacity(((cx_end - cx_start) * (cz_end - cz_start)) as usize);
+        for cz in cz_start..cz_end {
+            for cx in cx_start..cx_end {
+                region_coords.push((cx, cz));
+            }
+        }
+        let encoded_chunks: Result<Vec<((i32, i32), Vec<u8>)>, String> = region_coords
+            .par_iter()
+            .map(|&(cx, cz)| {
+                let overlays = chunk_voxels.get(&(cx, cz)).map(|v| v.as_slice());
+                let chunk_nbt =
+                    build_chunk_nbt(world, cx, cz, opts, overlays, scaled_edits_ref);
+                let compressed = write_nbt_zlib("", &chunk_nbt)?;
+                Ok(((cx, cz), compressed))
+            })
+            .collect();
+        let encoded_chunks = encoded_chunks?;
+        pack_region_mca(&encoded_chunks, now_secs)
+    };
+
+    // 4. Stream regions one at a time directly into ZIP or world folder (O(1 region) RAM)
     let output_path = if opts.export_zip {
         let zip_path = if destination.extension().is_some_and(|e| e == "zip") {
             destination.to_path_buf()
@@ -276,17 +325,22 @@ pub fn export_anvil_world(
         }
         let file = File::create(&zip_path).map_err(|e| format!("Create zip error: {e}"))?;
         let mut zip = ZipWriter::new(file);
-        let zip_opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        let zip_opts =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
 
         let root_folder = sanitize_folder_name(&opts.world_name);
         zip.start_file(format!("{root_folder}/level.dat"), zip_opts)
             .map_err(|e| e.to_string())?;
         zip.write_all(&level_dat_bytes).map_err(|e| e.to_string())?;
 
-        for (rel_path, data) in &region_files {
-            zip.start_file(format!("{root_folder}/{rel_path}"), zip_opts)
-                .map_err(|e| e.to_string())?;
-            zip.write_all(data).map_err(|e| e.to_string())?;
+        for rz in 0..regions_z as i32 {
+            for rx in 0..regions_x as i32 {
+                let mca_bytes = build_region(rx, rz)?;
+                let rel_path = format!("region/r.{rx}.{rz}.mca");
+                zip.start_file(format!("{root_folder}/{rel_path}"), zip_opts)
+                    .map_err(|e| e.to_string())?;
+                zip.write_all(&mca_bytes).map_err(|e| e.to_string())?;
+            }
         }
         zip.finish().map_err(|e| e.to_string())?;
         zip_path
@@ -296,9 +350,14 @@ pub fn export_anvil_world(
         fs::create_dir_all(&region_dir).map_err(|e| format!("Create world dir error: {e}"))?;
         fs::write(world_dir.join("level.dat"), &level_dat_bytes)
             .map_err(|e| format!("Write level.dat error: {e}"))?;
-        for (rel_path, data) in &region_files {
-            let full = world_dir.join(rel_path);
-            fs::write(&full, data).map_err(|e| format!("Write {rel_path} error: {e}"))?;
+        for rz in 0..regions_z as i32 {
+            for rx in 0..regions_x as i32 {
+                let mca_bytes = build_region(rx, rz)?;
+                let rel_path = format!("region/r.{rx}.{rz}.mca");
+                let full = world_dir.join(&rel_path);
+                fs::write(&full, &mca_bytes)
+                    .map_err(|e| format!("Write {rel_path} error: {e}"))?;
+            }
         }
         world_dir
     };
@@ -331,17 +390,21 @@ fn sanitize_folder_name(name: &str) -> String {
 }
 
 /// Build a full Minecraft 1.18+ / 1.20+ / 1.21 chunk compound for `(cx, cz)`.
-fn build_chunk_nbt(
+fn build_chunk_nbt<'a>(
     world: &TerrainWorld,
     cx: i32,
     cz: i32,
     opts: &ExportOptions,
-    extra_voxels: Option<&[(usize, i32, usize, String)]>,
+    extra_voxels: Option<&'a [(usize, i32, usize, String)]>,
+    scaled_grid_edits: Option<&'a HashMap<(usize, usize), Vec<(i32, &'a str)>>>,
 ) -> NbtTag {
     let min_y = world.min_y; // -64
     let max_y = world.max_y; // 320
     let total_h = (max_y - min_y) as usize; // 384
     let num_sections = total_h / 16; // 24
+    let scale = world.world_scale.max(1);
+    let total_w = world.world_block_width();
+    let total_d = world.world_block_depth();
 
     // Resolve the 16x16 columns once
     let mut col_surface_y = [0i32; 256];
@@ -351,26 +414,61 @@ fn build_chunk_nbt(
     let mut col_sub_depth = [0u8; 256];
     let mut col_biome = [0u8; 256];
 
+    // Group extra object voxels by section index
+    let mut section_extras: Vec<Vec<(usize, usize, usize, &str)>> = vec![Vec::new(); num_sections];
+
     for lz in 0..16usize {
         for lx in 0..16usize {
-            let wx = (cx * 16 + lx as i32).clamp(0, (world.width - 1) as i32) as usize;
-            let wz = (cz * 16 + lz as i32).clamp(0, (world.depth - 1) as i32) as usize;
             let cidx = lz * 16 + lx;
-            let resolved = world.resolve_column(wx, wz);
-            let h = world.height_at(wx, wz).round() as i32;
-            let w_lvl = world.effective_water_level(wx, wz).round() as i32;
+            if scale == 1 {
+                let wx = (cx * 16 + lx as i32).clamp(0, (world.width - 1) as i32) as usize;
+                let wz = (cz * 16 + lz as i32).clamp(0, (world.depth - 1) as i32) as usize;
+                let resolved = world.resolve_column(wx, wz);
+                let h = world.height_at(wx, wz).round() as i32;
+                let w_lvl = world.effective_water_level(wx, wz).round() as i32;
 
-            col_surface_y[cidx] = h.clamp(min_y + 1, max_y - 2);
-            col_water_y[cidx] = w_lvl.clamp(min_y, max_y - 2);
-            col_surface_blk.push(resolved.surface_block);
-            col_sub_blk.push(resolved.subsurface_block);
-            col_sub_depth[cidx] = resolved.subsurface_depth;
-            col_biome[cidx] = resolved.biome;
+                col_surface_y[cidx] = h.clamp(min_y + 1, max_y - 2);
+                col_water_y[cidx] = w_lvl.clamp(min_y, max_y - 2);
+                col_surface_blk.push(resolved.surface_block);
+                col_sub_blk.push(resolved.subsurface_block);
+                col_sub_depth[cidx] = resolved.subsurface_depth;
+                col_biome[cidx] = resolved.biome;
+            } else {
+                let bx = (cx * 16 + lx as i32).clamp(0, (total_w - 1) as i32) as usize;
+                let bz = (cz * 16 + lz as i32).clamp(0, (total_d - 1) as i32) as usize;
+                let fx = bx as f32 / scale as f32;
+                let fz = bz as f32 / scale as f32;
+                let gx_mat = (fx.round() as usize).min(world.width - 1);
+                let gz_mat = (fz.round() as usize).min(world.depth - 1);
+                let resolved = world.resolve_column(gx_mat, gz_mat);
+                let h = world.sample_height_bilinear(fx, fz).round() as i32;
+                let w_lvl = world.sample_water_bilinear(fx, fz).round() as i32;
+
+                col_surface_y[cidx] = h.clamp(min_y + 1, max_y - 2);
+                col_water_y[cidx] = w_lvl.clamp(min_y, max_y - 2);
+                col_surface_blk.push(resolved.surface_block);
+                col_sub_blk.push(resolved.subsurface_block);
+                col_sub_depth[cidx] = resolved.subsurface_depth;
+                col_biome[cidx] = resolved.biome;
+
+                if let Some(grid_edits) = scaled_grid_edits {
+                    let gx = (bx / scale).min(world.width - 1);
+                    let gz = (bz / scale).min(world.depth - 1);
+                    if let Some(col_edits) = grid_edits.get(&(gx, gz)) {
+                        for &(wy, bid) in col_edits {
+                            if wy >= min_y && wy < max_y {
+                                let rel_y = (wy - min_y) as usize;
+                                let sec_idx = rel_y / 16;
+                                let ly = rel_y % 16;
+                                section_extras[sec_idx].push((lx, ly, lz, bid));
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
-    // Group extra object voxels by section index
-    let mut section_extras: Vec<Vec<(usize, usize, usize, &str)>> = vec![Vec::new(); num_sections];
     if let Some(voxels) = extra_voxels {
         for (lx, wy, lz, bid) in voxels {
             if *wy >= min_y && *wy < max_y {

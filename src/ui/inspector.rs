@@ -13,7 +13,10 @@ use crate::world::material_rules::{MaterialRule, WeightedBlock};
 use crate::world::objects::GroveCategory;
 use crate::world::paths::{builtin_path_palettes, BridgeStyle};
 use crate::world::terraces::ContourFieldsParams;
-use crate::world::terrain::{TerrainWorld, ViewportOverlay, WeatherMode};
+use crate::world::terrain::{
+    snap_world_size_pow2, world_grid_and_scale, TerrainWorld, ViewportOverlay, WeatherMode,
+    MAX_WORLD_SIZE_EXP, MIN_WORLD_SIZE_EXP,
+};
 use egui::{Color32, RichText, Ui};
 use glam::Vec3;
 
@@ -1162,12 +1165,7 @@ fn draw_world_ocean_tab(
                     ui.selectable_value(&mut state.gen_preset, p, p.label());
                 }
             });
-        ui.horizontal(|ui| {
-            ui.label("Size:");
-            for &sz in &[128usize, 256, 512] {
-                ui.selectable_value(&mut state.gen_size, sz, format!("{sz}×{sz}"));
-            }
-        });
+        world_size_pow2_slider(ui, &mut state.gen_size);
         ui.horizontal(|ui| {
             ui.label("Seed:");
             ui.add(egui::DragValue::new(&mut state.gen_seed));
@@ -1182,9 +1180,12 @@ fn draw_world_ocean_tab(
             let auto_ocean = world.auto_ocean;
             let sea = world.sea_level;
             let rec_biome = state.gen_preset.recommended_biome();
-            if state.gen_size != world.width || state.gen_size != world.depth {
-                *world = TerrainWorld::new_configured(
-                    state.gen_size,
+            let (target_grid, target_scale) = world_grid_and_scale(state.gen_size);
+            if target_grid != world.width
+                || target_grid != world.depth
+                || target_scale != world.world_scale
+            {
+                *world = TerrainWorld::new_sized(
                     state.gen_size,
                     state.gen_preset,
                     state.gen_seed,
@@ -1206,7 +1207,12 @@ fn draw_world_ocean_tab(
                 world.base_placed_objects.clear();
                 world.recompose_layers();
             }
-            *status_toast = format!("Generated {} ({}×{})", state.gen_preset.label(), world.width, world.depth);
+            *status_toast = format!(
+                "Generated {} ({}×{} blocks)",
+                state.gen_preset.label(),
+                world.world_block_width(),
+                world.world_block_depth()
+            );
         }
     });
 
@@ -1350,3 +1356,72 @@ fn draw_view_textures_tab(
         }
     });
 }
+
+/// Power-of-two snapping world size slider (`128 × 128` up to `32,768 × 32,768`).
+/// Dragging snaps evenly across every power of two (`128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768`),
+/// and typing any number (e.g. `30000`, `30k`, or `3500`) automatically snaps to the closest power of two.
+pub fn world_size_pow2_slider(ui: &mut Ui, size: &mut usize) -> bool {
+    *size = snap_world_size_pow2(*size);
+    let mut exp = (*size)
+        .trailing_zeros()
+        .clamp(MIN_WORLD_SIZE_EXP, MAX_WORLD_SIZE_EXP);
+    let resp = ui.add(
+        egui::Slider::new(&mut exp, MIN_WORLD_SIZE_EXP..=MAX_WORLD_SIZE_EXP)
+            .step_by(1.0)
+            .custom_formatter(|v, _| {
+                let sz = 1usize
+                    << (v.round() as u32).clamp(MIN_WORLD_SIZE_EXP, MAX_WORLD_SIZE_EXP);
+                format!("{sz} × {sz}")
+            })
+            .custom_parser(|s| {
+                let trimmed = s.trim().to_ascii_lowercase();
+                let first = trimmed
+                    .split(|c: char| c == '×' || c == 'x' || c.is_whitespace())
+                    .next()
+                    .unwrap_or("");
+                let (num_str, mult) = if let Some(stripped) = first.strip_suffix('k') {
+                    (stripped, 1000.0_f64)
+                } else {
+                    (first, 1.0_f64)
+                };
+                let cleaned: String = num_str
+                    .chars()
+                    .filter(|c| c.is_ascii_digit() || *c == '.')
+                    .collect();
+                let parsed = cleaned.parse::<f64>().ok()?;
+                let blocks = (parsed * mult).round().max(0.0) as usize;
+                let snapped = snap_world_size_pow2(blocks);
+                Some(snapped.trailing_zeros() as f64)
+            })
+            .text("World Size"),
+    );
+    let new_size = 1usize << exp;
+    let changed = new_size != *size;
+    *size = new_size;
+
+    let (grid, scale) = world_grid_and_scale(*size);
+    let chunks_side = (*size + 15) / 16;
+    let regions_side = (chunks_side + 31) / 32;
+    let total_regions = regions_side * regions_side;
+    let scale_note = if scale == 1 {
+        "1:1 native live voxel grid".to_string()
+    } else {
+        format!("{grid}×{grid} live edit grid @ {scale}× export scale")
+    };
+    ui.label(
+        RichText::new(format!(
+            "{}×{} blocks • {}×{} chunks ({} region{}) • {}",
+            *size,
+            *size,
+            chunks_side,
+            chunks_side,
+            total_regions,
+            if total_regions == 1 { "" } else { "s" },
+            scale_note
+        ))
+        .small()
+        .weak(),
+    );
+    resp.changed() || changed
+}
+

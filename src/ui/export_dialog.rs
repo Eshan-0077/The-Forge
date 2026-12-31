@@ -42,18 +42,42 @@ pub fn draw_export_dialog(
         .default_width(480.0)
         .resizable(false)
         .show(ctx, |ui| {
+            let total_w = world.world_block_width();
+            let total_d = world.world_block_depth();
+            let chunks_x = (total_w + 15) / 16;
+            let chunks_z = (total_d + 15) / 16;
+            let regions_x = (chunks_x + 31) / 32;
+            let regions_z = (chunks_z + 31) / 32;
+            let total_regions = regions_x * regions_z;
+            let scale_suffix = if world.world_scale > 1 {
+                format!(" • {}× scale", world.world_scale)
+            } else {
+                String::new()
+            };
             ui.label(
                 RichText::new(format!(
-                    "Terrain: {}×{} blocks ({} chunks) • {} 3D scene objects • {} path/bridge voxels",
-                    world.width,
-                    world.depth,
-                    ((world.width + 15) / 16) * ((world.depth + 15) / 16),
+                    "Terrain: {}×{} blocks ({} chunks, {} region{}){} • {} 3D objects • {} edits",
+                    total_w,
+                    total_d,
+                    chunks_x * chunks_z,
+                    total_regions,
+                    if total_regions == 1 { "" } else { "s" },
+                    scale_suffix,
                     world.scene_objects.len(),
                     world.voxel_edits.len()
                 ))
                 .small()
                 .weak(),
             );
+            if total_regions > 16 {
+                ui.label(
+                    RichText::new(format!(
+                        "Large multi-region export ({total_regions} .mca files): streams one region at a time to keep RAM low; writing may take extra disk space & time."
+                    ))
+                    .small()
+                    .color(Color32::from_rgb(240, 200, 120)),
+                );
+            }
             ui.separator();
 
             ui.horizontal(|ui| {

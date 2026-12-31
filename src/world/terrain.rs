@@ -81,6 +81,50 @@ pub struct TerrainSnapshot {
     pub scene_objects: Vec<SceneObject>,
 }
 
+/// Minimum selectable Minecraft world span (128 × 128 blocks = 2^7).
+pub const MIN_WORLD_SIZE: usize = 128;
+/// Maximum selectable Minecraft world span (32,768 × 32,768 blocks = 2^15, closest power of two to 30k × 30k).
+pub const MAX_WORLD_SIZE: usize = 32_768;
+/// Exponent range for power-of-two world sizes (`2^7 = 128` ..= `2^15 = 32,768`).
+pub const MIN_WORLD_SIZE_EXP: u32 = 7;
+pub const MAX_WORLD_SIZE_EXP: u32 = 15;
+/// Maximum live interactive voxel grid dimension in the 3D viewport.
+/// Worlds larger than 512 × 512 edit on a 512 × 512 live canvas paired with `world_scale`
+/// so RAM stays ~40 MB and editing remains 60 FPS while Anvil export streams full block dimensions.
+pub const MAX_LIVE_GRID_SIZE: usize = 512;
+
+fn default_world_scale() -> usize {
+    1
+}
+
+/// Snap any block dimension to the closest power of two in `[MIN_WORLD_SIZE, MAX_WORLD_SIZE]`.
+/// Ties round up to the higher power of two (e.g. `3000 -> 2048`, `3500 -> 4096`, `30000 -> 32768`).
+pub fn snap_world_size_pow2(value: usize) -> usize {
+    if value <= MIN_WORLD_SIZE {
+        return MIN_WORLD_SIZE;
+    }
+    if value >= MAX_WORLD_SIZE {
+        return MAX_WORLD_SIZE;
+    }
+    let next = value.next_power_of_two().min(MAX_WORLD_SIZE);
+    let prev = (next / 2).max(MIN_WORLD_SIZE);
+    if value - prev < next - value {
+        prev
+    } else {
+        next
+    }
+}
+
+/// Convert a requested Minecraft block span (snapped to power of two) into `(live_grid_size, world_scale)`.
+pub fn world_grid_and_scale(target_blocks: usize) -> (usize, usize) {
+    let snapped = snap_world_size_pow2(target_blocks);
+    if snapped <= MAX_LIVE_GRID_SIZE {
+        (snapped, 1)
+    } else {
+        (MAX_LIVE_GRID_SIZE, snapped / MAX_LIVE_GRID_SIZE)
+    }
+}
+
 /// Serializable `.forge` project file (backwards-compatible with V2 files via serde defaults).
 #[derive(Serialize, Deserialize)]
 pub struct ProjectFile {
@@ -88,6 +132,8 @@ pub struct ProjectFile {
     pub name: String,
     pub width: usize,
     pub depth: usize,
+    #[serde(default = "default_world_scale")]
+    pub world_scale: usize,
     pub sea_level: f32,
     pub auto_ocean: bool,
     pub heights: Vec<f32>,
@@ -119,6 +165,8 @@ pub struct TerrainWorld {
     pub name: String,
     pub width: usize,
     pub depth: usize,
+    /// Horizontal blocks per live grid cell (1 for <=512×512, 2..=64 for 1024..=32,768 worlds).
+    pub world_scale: usize,
     pub min_y: i32,
     pub max_y: i32,
     pub sea_level: f32,
@@ -188,6 +236,30 @@ impl TerrainWorld {
         )
     }
 
+    /// Create a Minecraft world targeting `target_blocks × target_blocks` (snapped to closest power of two up to 32,768).
+    /// Sizes <= 512 run 1:1 natively; larger sizes edit on a 512×512 live canvas paired with `world_scale`.
+    pub fn new_sized(
+        target_blocks: usize,
+        preset: TerrainPreset,
+        seed: u32,
+        sea_level: f32,
+        auto_ocean: bool,
+        default_biome: u8,
+    ) -> Self {
+        let (grid, scale) = world_grid_and_scale(target_blocks);
+        let mut world = Self::new_configured(
+            grid,
+            grid,
+            preset,
+            seed,
+            sea_level,
+            auto_ocean,
+            default_biome,
+        );
+        world.world_scale = scale;
+        world
+    }
+
     pub fn new_configured(
         width: usize,
         depth: usize,
@@ -218,6 +290,7 @@ impl TerrainWorld {
             name: "The_Forge_World".to_string(),
             width,
             depth,
+            world_scale: 1,
             min_y: -64,
             max_y: 320,
             sea_level,
@@ -260,6 +333,18 @@ impl TerrainWorld {
 
         world.recompute_all_cached();
         world
+    }
+
+    /// Total exported Minecraft block width (`width * world_scale`).
+    #[inline]
+    pub fn world_block_width(&self) -> usize {
+        self.width * self.world_scale.max(1)
+    }
+
+    /// Total exported Minecraft block depth (`depth * world_scale`).
+    #[inline]
+    pub fn world_block_depth(&self) -> usize {
+        self.depth * self.world_scale.max(1)
     }
 
     pub fn len(&self) -> usize {
@@ -306,6 +391,26 @@ impl TerrainWorld {
         let h11 = self.heights[z1 * self.width + x1];
         let a = h00 + (h10 - h00) * tx;
         let b = h01 + (h11 - h01) * tx;
+        a + (b - a) * tz
+    }
+
+    #[inline]
+    pub fn sample_water_bilinear(&self, fx: f32, fz: f32) -> f32 {
+        let x = fx.clamp(0.0, (self.width - 1) as f32);
+        let z = fz.clamp(0.0, (self.depth - 1) as f32);
+        let x0 = x.floor() as usize;
+        let z0 = z.floor() as usize;
+        let x1 = (x0 + 1).min(self.width - 1);
+        let z1 = (z0 + 1).min(self.depth - 1);
+        let tx = x - x0 as f32;
+        let tz = z - z0 as f32;
+
+        let w00 = self.effective_water_level(x0, z0);
+        let w10 = self.effective_water_level(x1, z0);
+        let w01 = self.effective_water_level(x0, z1);
+        let w11 = self.effective_water_level(x1, z1);
+        let a = w00 + (w10 - w00) * tx;
+        let b = w01 + (w11 - w01) * tx;
         a + (b - a) * tz
     }
 
@@ -860,6 +965,7 @@ impl TerrainWorld {
             name: self.name.clone(),
             width: self.width,
             depth: self.depth,
+            world_scale: self.world_scale.max(1),
             sea_level: self.sea_level,
             auto_ocean: self.auto_ocean,
             heights: if use_active {
@@ -938,6 +1044,7 @@ impl TerrainWorld {
             name: proj.name,
             width: proj.width,
             depth: proj.depth,
+            world_scale: proj.world_scale.max(1),
             min_y: -64,
             max_y: 320,
             sea_level: proj.sea_level,

@@ -1088,3 +1088,104 @@ fn test_phase4_architectural_massing_medieval_solver_and_anvil_export() {
     assert!(vobj.voxels.len() > 500);
     assert!(anchor[1] >= 60.0);
 }
+
+#[test]
+fn test_world_size_pow2_slider_and_scaled_streaming_anvil_export() {
+    use the_forge::world::terrain::{
+        snap_world_size_pow2, world_grid_and_scale, MAX_LIVE_GRID_SIZE, MAX_WORLD_SIZE,
+        MIN_WORLD_SIZE,
+    };
+
+    // 1. Power-of-two snapping across full 128 ..= 32,768 range
+    assert_eq!(snap_world_size_pow2(0), MIN_WORLD_SIZE);
+    assert_eq!(snap_world_size_pow2(100), 128);
+    assert_eq!(snap_world_size_pow2(128), 128);
+    assert_eq!(snap_world_size_pow2(200), 256);
+    assert_eq!(snap_world_size_pow2(256), 256);
+    assert_eq!(snap_world_size_pow2(300), 256);
+    assert_eq!(snap_world_size_pow2(512), 512);
+    assert_eq!(snap_world_size_pow2(768), 1024);
+    assert_eq!(snap_world_size_pow2(1000), 1024);
+    assert_eq!(snap_world_size_pow2(1024), 1024);
+    assert_eq!(snap_world_size_pow2(3000), 2048);
+    assert_eq!(snap_world_size_pow2(3500), 4096);
+    assert_eq!(snap_world_size_pow2(4096), 4096);
+    assert_eq!(snap_world_size_pow2(15_000), 16_384);
+    assert_eq!(snap_world_size_pow2(30_000), 32_768);
+    assert_eq!(snap_world_size_pow2(32_768), MAX_WORLD_SIZE);
+    assert_eq!(snap_world_size_pow2(50_000), MAX_WORLD_SIZE);
+
+    assert_eq!(world_grid_and_scale(256), (256, 1));
+    assert_eq!(world_grid_and_scale(512), (512, 1));
+    assert_eq!(world_grid_and_scale(1024), (MAX_LIVE_GRID_SIZE, 2));
+    assert_eq!(world_grid_and_scale(4096), (MAX_LIVE_GRID_SIZE, 8));
+    assert_eq!(world_grid_and_scale(30_000), (MAX_LIVE_GRID_SIZE, 64));
+
+    // 2. Creating a ~30k×30k world snaps to 32,768×32,768 on a fast 512×512 live canvas (scale 64×)
+    let big_world =
+        TerrainWorld::new_sized(30_000, TerrainPreset::FlatGrassY64, 7, 62.0, true, 0);
+    assert_eq!(big_world.width, 512);
+    assert_eq!(big_world.depth, 512);
+    assert_eq!(big_world.world_scale, 64);
+    assert_eq!(big_world.world_block_width(), 32_768);
+    assert_eq!(big_world.world_block_depth(), 32_768);
+
+    // Save/load `.forge` preserves `world_scale`
+    let proj_path =
+        std::env::temp_dir().join(format!("the_forge_32k_{}.forge", std::process::id()));
+    big_world.save_project(&proj_path).expect("save 32k .forge");
+    let loaded = TerrainWorld::load_project(&proj_path).expect("load 32k .forge");
+    assert_eq!(loaded.world_scale, 64);
+    assert_eq!(loaded.world_block_width(), 32_768);
+    assert_eq!(loaded.world_block_depth(), 32_768);
+    let _ = std::fs::remove_file(&proj_path);
+
+    // 3. Streaming multi-region Anvil export for a scaled world (48×48 live @ 12× = 576×576 blocks = 36×36 chunks = 2×2 regions)
+    let mut scaled_world = TerrainWorld::new_configured(
+        48,
+        48,
+        TerrainPreset::AlpineValley,
+        99,
+        62.0,
+        true,
+        0,
+    );
+    scaled_world.world_scale = 12;
+    scaled_world
+        .voxel_edits
+        .insert((10, 90, 10), "minecraft:stone_bricks".to_string());
+
+    let mca_dir =
+        std::env::temp_dir().join(format!("the_forge_scaled_mca_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&mca_dir);
+    let rep = export_anvil_world(
+        &scaled_world,
+        &mca_dir,
+        &ExportOptions {
+            world_name: "ScaledMultiRegion".into(),
+            version: MinecraftVersion::Java1211,
+            creative_mode: true,
+            allow_cheats: true,
+            export_zip: false,
+            bedrock_floor: true,
+        },
+    )
+    .expect("export scaled multi-region Anvil world");
+
+    assert_eq!(rep.chunks_written, 36 * 36);
+    assert_eq!(rep.regions_written, 4);
+    assert!(mca_dir.join("level.dat").exists());
+    for rz in 0..2 {
+        for rx in 0..2 {
+            let p = mca_dir.join(format!("region/r.{rx}.{rz}.mca"));
+            assert!(p.exists(), "Missing streamed region file {}", p.display());
+            assert!(
+                std::fs::metadata(&p).unwrap().len() >= 8192,
+                "Region file {} unexpectedly small",
+                p.display()
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&mca_dir);
+}
+

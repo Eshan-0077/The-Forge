@@ -6,7 +6,9 @@ use crate::tools::{
 };
 use crate::ui::asset_hub_panel::{draw_asset_hub_window, AssetHubUiState};
 use crate::ui::export_dialog::{draw_export_dialog, ExportDialogState};
-use crate::ui::inspector::{draw_inspector_panel, InspectorState, InspectorTab};
+use crate::ui::inspector::{
+    draw_inspector_panel, world_size_pow2_slider, InspectorState, InspectorTab,
+};
 use crate::viewport::camera::OrbitCamera;
 use crate::viewport::renderer::{
     push_transform_gizmo, push_wireframe_box, GizmoMode, RenderFrameParams, TerrainGlRenderer,
@@ -783,7 +785,7 @@ impl TheForgeApp {
         let mut create_now = false;
         egui::Window::new("New Minecraft World")
             .open(&mut is_open)
-            .default_width(390.0)
+            .default_width(430.0)
             .resizable(false)
             .show(ctx, |ui| {
                 let prev_preset = self.new_world_ui.preset;
@@ -798,12 +800,7 @@ impl TheForgeApp {
                     self.new_world_ui.default_biome = self.new_world_ui.preset.recommended_biome();
                 }
 
-                ui.horizontal(|ui| {
-                    ui.label("World Size:");
-                    for &sz in &[128usize, 256, 512] {
-                        ui.selectable_value(&mut self.new_world_ui.size, sz, format!("{sz}×{sz}"));
-                    }
-                });
+                world_size_pow2_slider(ui, &mut self.new_world_ui.size);
 
                 ui.checkbox(
                     &mut self.new_world_ui.auto_ocean,
@@ -850,8 +847,7 @@ impl TheForgeApp {
 
         self.new_world_ui.open = is_open;
         if create_now {
-            self.world = TerrainWorld::new_configured(
-                self.new_world_ui.size,
+            self.world = TerrainWorld::new_sized(
                 self.new_world_ui.size,
                 self.new_world_ui.preset,
                 self.new_world_ui.seed,
@@ -859,6 +855,7 @@ impl TheForgeApp {
                 self.new_world_ui.auto_ocean,
                 self.new_world_ui.default_biome,
             );
+            self.inspector.gen_size = self.world.world_block_width();
             self.camera.set_perspective_preset(self.world.width, self.world.depth);
             self.path_draft.spline.clear();
             self.river_draft.spline.clear();
@@ -869,10 +866,10 @@ impl TheForgeApp {
             self.brush.mode = EditorMode::ObjectMode;
             self.new_world_ui.open = false;
             self.status_toast = format!(
-                "Created {} ({}×{}, Water Y={:.0}, Auto-Ocean: {})",
+                "Created {} ({}×{} blocks, Water Y={:.0}, Auto-Ocean: {})",
                 self.new_world_ui.preset.label(),
-                self.world.width,
-                self.world.depth,
+                self.world.world_block_width(),
+                self.world.world_block_depth(),
                 self.world.sea_level,
                 if self.world.auto_ocean { "ON" } else { "OFF" }
             );
@@ -1151,8 +1148,16 @@ impl eframe::App for TheForgeApp {
                             Ok(loaded) => {
                                 self.camera.set_perspective_preset(loaded.width, loaded.depth);
                                 self.export_ui.opts.world_name = loaded.name.clone();
+                                let block_span = loaded.world_block_width();
+                                self.inspector.gen_size = block_span;
+                                self.new_world_ui.size = block_span;
                                 self.world = loaded;
-                                self.status_toast = format!("Opened {}", path.display());
+                                self.status_toast = format!(
+                                    "Opened {} ({}×{} blocks)",
+                                    path.display(),
+                                    self.world.world_block_width(),
+                                    self.world.world_block_depth()
+                                );
                             }
                             Err(e) => self.status_toast = format!("Open failed: {e}"),
                         }
@@ -1282,21 +1287,33 @@ impl eframe::App for TheForgeApp {
                 );
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let scale = self.world.world_scale.max(1);
                     if let Some(hit) = self.hover_hit {
                         let ix = (hit.x.round() as usize).min(self.world.width - 1);
                         let iz = (hit.z.round() as usize).min(self.world.depth - 1);
                         let idx = self.world.idx(ix, iz);
                         let slope = self.world.slopes_deg[idx];
                         let bdef = biome_by_index(self.world.biomes[idx]);
+                        let size_tag = if scale > 1 {
+                            format!(
+                                " | {}×{} ({}×)",
+                                self.world.world_block_width(),
+                                self.world.world_block_depth(),
+                                scale
+                            )
+                        } else {
+                            String::new()
+                        };
                         ui.label(
                             RichText::new(format!(
-                                "X:{} Y:{:.0} Z:{} | {:.0}° | {} | Layers:{}",
-                                ix,
+                                "X:{} Y:{:.0} Z:{} | {:.0}° | {} | Layers:{}{}",
+                                ix * scale,
                                 hit.y,
-                                iz,
+                                iz * scale,
                                 slope,
                                 bdef.name,
-                                self.world.layers.len()
+                                self.world.layers.len(),
+                                size_tag
                             ))
                             .small()
                             .color(Color32::from_rgb(165, 205, 235)),
