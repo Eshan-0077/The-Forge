@@ -66,45 +66,86 @@ impl MinecraftTextureAtlas {
         }
     }
 
+    /// Restore the crisp built-in 16×16 procedural Minecraft pixel-art atlas.
+    pub fn reset_to_builtin(&mut self) {
+        self.rgba.fill(255);
+        self.build_builtin_tiles();
+        self.source_label = "Built-in 16x16 Pixel Atlas".to_string();
+        self.revision += 1;
+    }
+
+    /// Load a Minecraft Resource Pack from either a `.zip`/`.jar` archive or an unzipped folder.
+    pub fn load_resource_pack(&mut self, path: &Path) -> Result<usize, String> {
+        if path.is_dir() {
+            self.load_from_directory(path)
+        } else {
+            self.load_from_zip_or_jar(path)
+        }
+    }
+
+    /// Extract a single 16×16 RGBA tile (1024 bytes) by tile name for UI texture previews.
+    pub fn extract_tile_rgba(&self, tile_name: &str) -> Option<Vec<u8>> {
+        let &slot = self.name_to_slot.get(tile_name)?;
+        let tx = (slot as usize) % ATLAS_TILES;
+        let ty = (slot as usize) / ATLAS_TILES;
+        let ox = tx * TILE_SIZE;
+        let oy = ty * TILE_SIZE;
+        let mut out = vec![0u8; TILE_SIZE * TILE_SIZE * 4];
+        for y in 0..TILE_SIZE {
+            let src_start = ((oy + y) * ATLAS_PX + ox) * 4;
+            let dst_start = y * TILE_SIZE * 4;
+            out[dst_start..dst_start + TILE_SIZE * 4]
+                .copy_from_slice(&self.rgba[src_start..src_start + TILE_SIZE * 4]);
+        }
+        Some(out)
+    }
+
+    fn decode_tile_png(bytes: &[u8]) -> Option<Vec<u8>> {
+        let img = image::load_from_memory(bytes).ok()?;
+        // Animated textures (like water_still) are tall strips -> take top square frame
+        let (iw, ih) = (img.width(), img.height());
+        let cropped = if ih > iw {
+            img.crop_imm(0, 0, iw, iw)
+        } else {
+            img
+        };
+        let resized = cropped
+            .resize_exact(TILE_SIZE as u32, TILE_SIZE as u32, FilterType::Nearest)
+            .to_rgba8();
+        Some(resized.into_raw())
+    }
+
     /// Load real `assets/minecraft/textures/block/*.png` from a Minecraft client `.jar` or Resource Pack `.zip`.
+    /// Supports both root-level packs and packs wrapped inside a top-level folder inside the `.zip`.
     pub fn load_from_zip_or_jar(&mut self, path: &Path) -> Result<usize, String> {
         let file = File::open(path).map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
         let mut archive =
             ZipArchive::new(file).map_err(|e| format!("Invalid .jar/.zip archive: {e}"))?;
 
-        let mut loaded = 0usize;
+        let mut decoded: Vec<(u16, Vec<u8>)> = Vec::new();
         for i in 0..archive.len() {
             let mut entry = match archive.by_index(i) {
                 Ok(e) => e,
                 Err(_) => continue,
             };
-            let name = entry.name().to_string();
-            // Match `assets/minecraft/textures/block/<tile>.png`
-            if let Some(rest) = name
-                .strip_prefix("assets/minecraft/textures/block/")
-                .or_else(|| name.strip_prefix("assets/minecraft/textures/blocks/"))
-            {
-                if let Some(stem) = rest.strip_suffix(".png") {
-                    if let Some(&slot) = self.name_to_slot.get(stem) {
-                        let mut bytes = Vec::new();
-                        if entry.read_to_end(&mut bytes).is_ok() {
-                            if let Ok(img) = image::load_from_memory(&bytes) {
-                                // Animated textures (like water_still) are tall strips -> take top square frame
-                                let (iw, ih) = (img.width(), img.height());
-                                let cropped = if ih > iw {
-                                    img.crop_imm(0, 0, iw, iw)
-                                } else {
-                                    img
-                                };
-                                let resized = cropped
-                                    .resize_exact(
-                                        TILE_SIZE as u32,
-                                        TILE_SIZE as u32,
-                                        FilterType::Nearest,
-                                    )
-                                    .to_rgba8();
-                                self.blit_tile(slot, resized.as_raw());
-                                loaded += 1;
+            let normalized = entry.name().replace('\\', "/");
+            let rest = normalized
+                .find("assets/minecraft/textures/block/")
+                .map(|idx| &normalized[idx + "assets/minecraft/textures/block/".len()..])
+                .or_else(|| {
+                    normalized
+                        .find("assets/minecraft/textures/blocks/")
+                        .map(|idx| &normalized[idx + "assets/minecraft/textures/blocks/".len()..])
+                });
+            if let Some(rest) = rest {
+                if !rest.contains('/') {
+                    if let Some(stem) = rest.strip_suffix(".png") {
+                        if let Some(&slot) = self.name_to_slot.get(stem) {
+                            let mut bytes = Vec::new();
+                            if entry.read_to_end(&mut bytes).is_ok() {
+                                if let Some(rgba) = Self::decode_tile_png(&bytes) {
+                                    decoded.push((slot, rgba));
+                                }
                             }
                         }
                     }
@@ -112,15 +153,102 @@ impl MinecraftTextureAtlas {
             }
         }
 
-        if loaded == 0 {
-            return Err("No matching assets/minecraft/textures/block/*.png files found inside archive.".into());
+        if decoded.is_empty() {
+            return Err(
+                "No matching assets/minecraft/textures/block/*.png files found inside archive."
+                    .into(),
+            );
+        }
+
+        // Rebuild defaults first so leftover tiles from any previous pack do not bleed through
+        self.rgba.fill(255);
+        self.build_builtin_tiles();
+        let loaded = decoded.len();
+        for (slot, rgba) in decoded {
+            self.blit_tile(slot, &rgba);
         }
 
         let fname = path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("Resource Pack");
-        self.source_label = format!("Minecraft Pack: {fname} ({loaded} textures)");
+        self.source_label = format!("Resource Pack: {fname} ({loaded} textures)");
+        self.revision += 1;
+        Ok(loaded)
+    }
+
+    /// Load an unzipped Minecraft Resource Pack folder directly (supports root pack folder or `block/` folder).
+    pub fn load_from_directory(&mut self, dir: &Path) -> Result<usize, String> {
+        let candidates = [
+            dir.join("assets").join("minecraft").join("textures").join("block"),
+            dir.join("assets").join("minecraft").join("textures").join("blocks"),
+            dir.to_path_buf(),
+        ];
+        let mut block_dir = candidates.into_iter().find(|p| p.is_dir());
+
+        // Also check one level down if user selected a wrapper directory containing the pack folder
+        if block_dir.as_deref() == Some(dir) {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let sub = entry.path();
+                    if sub.is_dir() {
+                        let nested = sub.join("assets").join("minecraft").join("textures").join("block");
+                        if nested.is_dir() {
+                            block_dir = Some(nested);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let block_dir = block_dir.ok_or_else(|| {
+            format!(
+                "Could not find assets/minecraft/textures/block/ inside {}",
+                dir.display()
+            )
+        })?;
+
+        let entries = std::fs::read_dir(&block_dir)
+            .map_err(|e| format!("Failed to read {}: {e}", block_dir.display()))?;
+        let mut decoded: Vec<(u16, Vec<u8>)> = Vec::new();
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+            {
+                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                    if let Some(&slot) = self.name_to_slot.get(stem) {
+                        if let Ok(bytes) = std::fs::read(&p) {
+                            if let Some(rgba) = Self::decode_tile_png(&bytes) {
+                                decoded.push((slot, rgba));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if decoded.is_empty() {
+            return Err(format!(
+                "No matching Minecraft block .png files found in {}",
+                block_dir.display()
+            ));
+        }
+
+        self.rgba.fill(255);
+        self.build_builtin_tiles();
+        let loaded = decoded.len();
+        for (slot, rgba) in decoded {
+            self.blit_tile(slot, &rgba);
+        }
+
+        let fname = dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Custom Pack");
+        self.source_label = format!("Resource Pack: {fname} ({loaded} textures)");
         self.revision += 1;
         Ok(loaded)
     }
@@ -846,3 +974,50 @@ pub fn detect_minecraft_version_jars() -> Vec<PathBuf> {
     found.sort_by(|a, b| b.0.cmp(&a.0));
     found.into_iter().map(|(_, p)| p).collect()
 }
+
+/// Detect installed Minecraft Resource Packs (`.zip` archives and unzipped folders) inside `.minecraft/resourcepacks/`.
+pub fn detect_minecraft_resource_packs() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    #[cfg(target_os = "windows")]
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        roots.push(PathBuf::from(appdata).join(".minecraft").join("resourcepacks"));
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok(home) = std::env::var("HOME") {
+        roots.push(
+            PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("minecraft")
+                .join("resourcepacks"),
+        );
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(home) = std::env::var("HOME") {
+        roots.push(PathBuf::from(home).join(".minecraft").join("resourcepacks"));
+    }
+
+    let mut found: Vec<PathBuf> = Vec::new();
+    for root in roots {
+        if let Ok(entries) = std::fs::read_dir(&root) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file()
+                    && p.extension()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+                {
+                    found.push(p);
+                } else if p.is_dir()
+                    && (p.join("pack.mcmeta").exists()
+                        || p.join("assets").join("minecraft").join("textures").exists())
+                {
+                    found.push(p);
+                }
+            }
+        }
+    }
+    found.sort();
+    found
+}
+

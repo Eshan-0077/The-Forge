@@ -158,7 +158,21 @@ pub fn export_anvil_world(
     destination: &Path,
     opts: &ExportOptions,
 ) -> Result<ExportReport, String> {
+    export_anvil_world_with_progress(world, destination, opts, |_, _| {})
+}
+
+/// Same as `export_anvil_world`, invoking `on_progress(fraction_0_to_1, detail_label)` after each region.
+pub fn export_anvil_world_with_progress<F>(
+    world: &TerrainWorld,
+    destination: &Path,
+    opts: &ExportOptions,
+    mut on_progress: F,
+) -> Result<ExportReport, String>
+where
+    F: FnMut(f32, String),
+{
     let start = std::time::Instant::now();
+    on_progress(0.02, "Indexing blocks & structures...".to_string());
     let scale = world.world_scale.max(1);
     let total_w = world.world_block_width();
     let total_d = world.world_block_depth();
@@ -333,6 +347,7 @@ pub fn export_anvil_world(
             .map_err(|e| e.to_string())?;
         zip.write_all(&level_dat_bytes).map_err(|e| e.to_string())?;
 
+        let mut done_regions = 0usize;
         for rz in 0..regions_z as i32 {
             for rx in 0..regions_x as i32 {
                 let mca_bytes = build_region(rx, rz)?;
@@ -340,9 +355,16 @@ pub fn export_anvil_world(
                 zip.start_file(format!("{root_folder}/{rel_path}"), zip_opts)
                     .map_err(|e| e.to_string())?;
                 zip.write_all(&mca_bytes).map_err(|e| e.to_string())?;
+                done_regions += 1;
+                let frac = 0.05 + 0.94 * (done_regions as f32 / regions_written.max(1) as f32);
+                on_progress(
+                    frac,
+                    format!("Writing region {done_regions} / {regions_written} (r.{rx}.{rz}.mca)"),
+                );
             }
         }
         zip.finish().map_err(|e| e.to_string())?;
+        on_progress(1.0, "Finalizing world archive...".to_string());
         zip_path
     } else {
         let world_dir = destination.to_path_buf();
@@ -350,6 +372,7 @@ pub fn export_anvil_world(
         fs::create_dir_all(&region_dir).map_err(|e| format!("Create world dir error: {e}"))?;
         fs::write(world_dir.join("level.dat"), &level_dat_bytes)
             .map_err(|e| format!("Write level.dat error: {e}"))?;
+        let mut done_regions = 0usize;
         for rz in 0..regions_z as i32 {
             for rx in 0..regions_x as i32 {
                 let mca_bytes = build_region(rx, rz)?;
@@ -357,8 +380,15 @@ pub fn export_anvil_world(
                 let full = world_dir.join(&rel_path);
                 fs::write(&full, &mca_bytes)
                     .map_err(|e| format!("Write {rel_path} error: {e}"))?;
+                done_regions += 1;
+                let frac = 0.05 + 0.94 * (done_regions as f32 / regions_written.max(1) as f32);
+                on_progress(
+                    frac,
+                    format!("Writing region {done_regions} / {regions_written} (r.{rx}.{rz}.mca)"),
+                );
             }
         }
+        on_progress(1.0, "World export complete!".to_string());
         world_dir
     };
 

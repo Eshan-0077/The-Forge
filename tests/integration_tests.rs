@@ -1189,3 +1189,97 @@ fn test_world_size_pow2_slider_and_scaled_streaming_anvil_export() {
     let _ = std::fs::remove_dir_all(&mca_dir);
 }
 
+#[test]
+fn test_custom_minecraft_resource_pack_zip_folder_and_progress_export() {
+    use image::{ImageBuffer, Rgba};
+    use std::io::Write;
+    use the_forge::export::anvil::export_anvil_world_with_progress;
+    use zip::write::SimpleFileOptions;
+    use zip::ZipWriter;
+
+    let pid = std::process::id();
+    let pack_dir = std::env::temp_dir().join(format!("the_forge_mc_pack_{pid}"));
+    let block_dir = pack_dir.join("assets/minecraft/textures/block");
+    let _ = std::fs::remove_dir_all(&pack_dir);
+    std::fs::create_dir_all(&block_dir).expect("create temp resource pack folder");
+
+    // Create a distinctive bright-magenta 16x16 PNG for `stone.png` and emerald-green for `oak_planks.png`
+    let mut stone_img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::new(16, 16);
+    for p in stone_img.pixels_mut() {
+        *p = Rgba([220, 40, 190, 255]);
+    }
+    let stone_path = block_dir.join("stone.png");
+    stone_img.save(&stone_path).expect("save custom stone.png");
+
+    let mut planks_img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::new(16, 16);
+    for p in planks_img.pixels_mut() {
+        *p = Rgba([40, 210, 120, 255]);
+    }
+    let planks_path = block_dir.join("oak_planks.png");
+    planks_img.save(&planks_path).expect("save custom oak_planks.png");
+
+    // 1. Load unzipped Minecraft resource pack folder directly
+    let mut atlas = MinecraftTextureAtlas::new_builtin();
+    let builtin_stone = atlas.extract_tile_rgba("stone").expect("extract builtin stone");
+    assert_eq!(builtin_stone.len(), 16 * 16 * 4);
+
+    let loaded_dir = atlas
+        .load_resource_pack(&pack_dir)
+        .expect("load unzipped resource pack folder");
+    assert_eq!(loaded_dir, 2);
+    let custom_stone = atlas.extract_tile_rgba("stone").expect("extract custom stone");
+    assert_eq!(&custom_stone[0..4], &[220, 40, 190, 255]);
+
+    // 2. Reset back to built-in restores original stone pixels cleanly
+    atlas.reset_to_builtin();
+    let restored_stone = atlas.extract_tile_rgba("stone").expect("extract restored stone");
+    assert_eq!(restored_stone, builtin_stone);
+
+    // 3. Load nested-subfolder `.zip` Minecraft resource pack (`MyCustomPack/assets/minecraft/textures/block/stone.png`)
+    let zip_path = std::env::temp_dir().join(format!("the_forge_nested_pack_{pid}.zip"));
+    {
+        let file = std::fs::File::create(&zip_path).expect("create pack zip");
+        let mut zip = ZipWriter::new(file);
+        let opts = SimpleFileOptions::default();
+        zip.start_file("MyCustomPack/assets/minecraft/textures/block/stone.png", opts)
+            .expect("zip start stone.png");
+        zip.write_all(&std::fs::read(&stone_path).unwrap())
+            .expect("zip write stone.png");
+        zip.finish().expect("zip finish");
+    }
+    let loaded_zip = atlas
+        .load_resource_pack(&zip_path)
+        .expect("load nested-folder resource pack zip");
+    assert_eq!(loaded_zip, 1);
+    let zip_stone = atlas.extract_tile_rgba("stone").expect("extract zip stone");
+    assert_eq!(&zip_stone[0..4], &[220, 40, 190, 255]);
+
+    let _ = std::fs::remove_dir_all(&pack_dir);
+    let _ = std::fs::remove_file(&zip_path);
+
+    // 4. Verify progress-reporting Anvil export reports monotonic progress up to 1.0 for loading screen
+    let world = TerrainWorld::new_configured(32, 32, TerrainPreset::FlatGrassY64, 5, 62.0, true, 0);
+    let out_dir = std::env::temp_dir().join(format!("the_forge_prog_export_{pid}"));
+    let _ = std::fs::remove_dir_all(&out_dir);
+    let mut progress_steps: Vec<f32> = Vec::new();
+    let rep = export_anvil_world_with_progress(
+        &world,
+        &out_dir,
+        &ExportOptions {
+            world_name: "ProgressTest".into(),
+            version: MinecraftVersion::Java1211,
+            creative_mode: true,
+            allow_cheats: true,
+            export_zip: false,
+            bedrock_floor: true,
+        },
+        |frac, _| progress_steps.push(frac),
+    )
+    .expect("progress-reporting anvil export");
+    assert_eq!(rep.chunks_written, 4);
+    assert!(progress_steps.len() >= 2);
+    assert!((*progress_steps.last().unwrap() - 1.0).abs() < 1e-4);
+    let _ = std::fs::remove_dir_all(&out_dir);
+}
+
+

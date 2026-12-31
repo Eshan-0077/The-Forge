@@ -161,6 +161,7 @@ pub struct ResolvedColumn {
 }
 
 /// Main editable Minecraft voxel world state with Non-Destructive Layer Stack.
+#[derive(Clone)]
 pub struct TerrainWorld {
     pub name: String,
     pub width: usize,

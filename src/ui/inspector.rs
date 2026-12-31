@@ -1,10 +1,13 @@
 use crate::tools::{BrushSettings, EditorMode};
+use crate::ui::mc_widgets::{
+    mc_button, mc_button_full, mc_card, mc_section, mc_slider_f32, mc_slider_usize, mc_tab_button,
+    mc_world_size_pow2_slider, McButtonTone,
+};
 use crate::viewport::camera::OrbitCamera;
-use crate::viewport::textures::MinecraftTextureAtlas;
+use crate::viewport::textures::{detect_minecraft_resource_packs, MinecraftTextureAtlas};
 use crate::world::biomes::builtin_biomes;
 use crate::world::blocks::{block_color, builtin_blocks};
-use crate::world::erosion::{apply_hydraulic_erosion, apply_thermal_erosion, ErosionParams};
-use crate::world::generators::{generate_heightfield, TerrainPreset};
+use crate::world::generators::TerrainPreset;
 use crate::world::groves::GroveScatterParams;
 use crate::world::landforms::{GeologicalLandformsParams, PadShape};
 use crate::world::layers::{AutoPolishParams, LayerKind};
@@ -13,19 +16,36 @@ use crate::world::material_rules::{MaterialRule, WeightedBlock};
 use crate::world::objects::GroveCategory;
 use crate::world::paths::{builtin_path_palettes, BridgeStyle};
 use crate::world::terraces::ContourFieldsParams;
-use crate::world::terrain::{
-    snap_world_size_pow2, world_grid_and_scale, TerrainWorld, ViewportOverlay, WeatherMode,
-    MAX_WORLD_SIZE_EXP, MIN_WORLD_SIZE_EXP,
-};
-use egui::{Color32, RichText, Ui};
+use crate::world::terrain::{TerrainWorld, ViewportOverlay, WeatherMode};
+use egui::{Color32, ColorImage, RichText, TextureHandle, TextureOptions, Ui};
 use glam::Vec3;
+use std::path::PathBuf;
+
+/// Actions returned from the Inspector that should run off-thread behind the Minecraft loading screen.
+pub enum InspectorAction {
+    None,
+    GenerateWorld {
+        target_blocks: usize,
+        preset: TerrainPreset,
+        seed: u32,
+        sea_level: f32,
+        auto_ocean: bool,
+        default_biome: u8,
+    },
+    RunHydraulicErosion {
+        droplets: usize,
+    },
+    RunThermalErosion {
+        passes: usize,
+    },
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InspectorTab {
     Layers,
-    SceneObject,
-    AutoTexture,
     WorldAndOcean,
+    AutoTexture,
+    SceneObject,
     ViewAndTextures,
 }
 
@@ -42,12 +62,17 @@ pub struct InspectorState {
     pub show_wireframe: bool,
     pub show_chunk_grid: bool,
     pub uniform_scale_lock: bool,
+    pub settings_window_open: bool,
+    pub detected_resource_packs: Vec<PathBuf>,
+    pub packs_scanned: bool,
+    pub preview_tiles: Vec<(String, TextureHandle)>,
+    pub preview_atlas_rev: u64,
 }
 
 impl Default for InspectorState {
     fn default() -> Self {
         Self {
-            tab: InspectorTab::Layers,
+            tab: InspectorTab::WorldAndOcean,
             gen_preset: TerrainPreset::FlatGrassY64,
             gen_size: 256,
             gen_seed: 42,
@@ -59,6 +84,11 @@ impl Default for InspectorState {
             show_wireframe: false,
             show_chunk_grid: false,
             uniform_scale_lock: true,
+            settings_window_open: false,
+            detected_resource_packs: Vec::new(),
+            packs_scanned: false,
+            preview_tiles: Vec::new(),
+            preview_atlas_rev: 0,
         }
     }
 }
@@ -71,128 +101,177 @@ pub fn draw_inspector_panel(
     camera: &mut OrbitCamera,
     atlas: &mut MinecraftTextureAtlas,
     status_toast: &mut String,
-) {
-    // 1. Top Half: Blender-style Scene Outliner!
-    ui.label(
-        RichText::new(format!(
-            "Scene Outliner ({} 3D objects)",
-            world.scene_objects.len()
-        ))
-        .strong()
-        .color(Color32::from_rgb(245, 198, 120)),
-    );
-    egui::Frame::group(ui.style())
-        .fill(Color32::from_rgb(16, 19, 25))
-        .show(ui, |ui| {
-            egui::ScrollArea::vertical()
-                .id_salt("scene_outliner_scroll")
-                .max_height(135.0)
-                .show(ui, |ui| {
-                    if world.scene_objects.is_empty() {
-                        ui.label(
-                            RichText::new(
-                                "No 3D models in scene yet. Use '3D Model / Select' or 'Asset Library' to place .obj / .glb / .schem models.",
-                            )
-                            .small()
-                            .weak(),
-                        );
-                    } else {
-                        let mut select_uid: Option<u64> = None;
-                        let mut toggle_vis: Option<u64> = None;
-                        let mut delete_uid: Option<u64> = None;
-                        let mut focus_pos: Option<Vec3> = None;
-
-                        for sobj in &world.scene_objects {
-                            let selected = world.selected_scene_uid == Some(sobj.uid);
-                            ui.horizontal(|ui| {
-                                let eye_txt = if sobj.visible { "👁" } else { "○" };
-                                if ui.small_button(eye_txt).clicked() {
-                                    toggle_vis = Some(sobj.uid);
-                                }
-                                if ui.selectable_label(selected, &sobj.name).clicked() {
-                                    select_uid = Some(sobj.uid);
-                                    state.tab = InspectorTab::SceneObject;
-                                }
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui.small_button("×").on_hover_text("Delete").clicked() {
-                                            delete_uid = Some(sobj.uid);
-                                        }
-                                        if ui.small_button("◎").on_hover_text("Focus Camera").clicked() {
-                                            focus_pos = Some(Vec3::from_array(sobj.position));
-                                        }
-                                    },
-                                );
-                            });
-                        }
-
-                        if let Some(uid) = select_uid {
-                            world.selected_scene_uid = Some(uid);
-                        }
-                        if let Some(uid) = toggle_vis {
-                            if let Some(o) = world.scene_objects.iter_mut().find(|o| o.uid == uid) {
-                                o.visible = !o.visible;
-                                world.objects_revision += 1;
-                            }
-                        }
-                        if let Some(uid) = delete_uid {
-                            world.push_undo_snapshot();
-                            world.scene_objects.retain(|o| o.uid != uid);
-                            if world.selected_scene_uid == Some(uid) {
-                                world.selected_scene_uid = None;
-                                brush.mode = EditorMode::ObjectMode;
-                            }
-                            world.objects_revision += 1;
-                            *status_toast = "Removed object from scene".into();
-                        }
-                        if let Some(p) = focus_pos {
-                            camera.target = p + Vec3::new(0.0, 6.0, 0.0);
-                            camera.distance = camera.distance.min(72.0);
-                        }
-                    }
-                });
-        });
-
-    ui.add_space(6.0);
+) -> InspectorAction {
+    // Clean, spacious Minecraft-styled tab strip at top of Inspector
+    let avail = ui.available_width();
+    let tab_w = ((avail - 16.0) / 5.0).max(46.0);
     ui.horizontal(|ui| {
-        ui.selectable_value(
-            &mut state.tab,
-            InspectorTab::Layers,
-            format!("Layers ({})", world.layers.len()),
-        );
-        ui.selectable_value(&mut state.tab, InspectorTab::SceneObject, "Object");
-        ui.selectable_value(&mut state.tab, InspectorTab::AutoTexture, "Rules");
-        ui.selectable_value(&mut state.tab, InspectorTab::WorldAndOcean, "World");
-        ui.selectable_value(&mut state.tab, InspectorTab::ViewAndTextures, "View");
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let obj_label = if world.scene_objects.is_empty() {
+            "3D".to_string()
+        } else {
+            format!("3D ({})", world.scene_objects.len())
+        };
+        let layer_label = if world.layers.is_empty() {
+            "Layers".to_string()
+        } else {
+            format!("Layers ({})", world.layers.len())
+        };
+        if mc_tab_button(ui, state.tab == InspectorTab::WorldAndOcean, "World", tab_w).clicked() {
+            state.tab = InspectorTab::WorldAndOcean;
+        }
+        if mc_tab_button(ui, state.tab == InspectorTab::Layers, &layer_label, tab_w).clicked() {
+            state.tab = InspectorTab::Layers;
+        }
+        if mc_tab_button(ui, state.tab == InspectorTab::SceneObject, &obj_label, tab_w).clicked() {
+            state.tab = InspectorTab::SceneObject;
+        }
+        if mc_tab_button(ui, state.tab == InspectorTab::AutoTexture, "Blocks", tab_w).clicked() {
+            state.tab = InspectorTab::AutoTexture;
+        }
+        if mc_tab_button(
+            ui,
+            state.tab == InspectorTab::ViewAndTextures,
+            "Settings",
+            tab_w,
+        )
+        .clicked()
+        {
+            state.tab = InspectorTab::ViewAndTextures;
+        }
     });
-    ui.separator();
+    ui.add_space(6.0);
 
-    egui::ScrollArea::vertical().show(ui, |ui| match state.tab {
-        InspectorTab::Layers => draw_layers_tab(ui, world, status_toast),
-        InspectorTab::SceneObject => {
-            draw_scene_object_tab(ui, state, world, brush, status_toast)
-        }
-        InspectorTab::AutoTexture => draw_auto_texture_tab(ui, world),
-        InspectorTab::WorldAndOcean => {
-            draw_world_ocean_tab(ui, state, world, camera, status_toast)
-        }
-        InspectorTab::ViewAndTextures => {
-            draw_view_textures_tab(ui, state, world, camera, atlas, status_toast)
-        }
-    });
+    let mut action = InspectorAction::None;
+    egui::ScrollArea::vertical()
+        .id_salt("inspector_body_scroll")
+        .show(ui, |ui| match state.tab {
+            InspectorTab::Layers => draw_layers_tab(ui, world, status_toast),
+            InspectorTab::SceneObject => {
+                draw_scene_object_tab(ui, state, world, brush, camera, status_toast);
+            }
+            InspectorTab::AutoTexture => draw_auto_texture_tab(ui, world),
+            InspectorTab::WorldAndOcean => {
+                action = draw_world_ocean_tab(ui, state, world, status_toast);
+            }
+            InspectorTab::ViewAndTextures => {
+                draw_settings_contents(ui, state, world, camera, atlas, status_toast);
+            }
+        });
+    action
 }
 
 fn draw_layers_tab(ui: &mut Ui, world: &mut TerrainWorld, status_toast: &mut String) {
+    mc_section(
+        ui,
+        "layers_add_card",
+        "Add Parametric Layer",
+        Some("Non-destructive effects you can toggle, tweak, or remove anytime"),
+        true,
+        |ui| {
+            let half = ((ui.available_width() - 8.0) * 0.5).max(90.0);
+            ui.horizontal(|ui| {
+                if crate::ui::mc_widgets::mc_button_ex(
+                    ui,
+                    "+ Fields & Terraces",
+                    McButtonTone::Stone,
+                    egui::vec2(half, 28.0),
+                    true,
+                )
+                .on_hover_text("Contour-following Rice Terraces, Wheat Fields, and Wildflowers")
+                .clicked()
+                {
+                    let seed = rand::random::<u64>() % 100_000 + 1;
+                    let n = world.layers.len() + 1;
+                    world.add_layer(
+                        format!("Fields & Terraces #{n}"),
+                        LayerKind::ContourFields(ContourFieldsParams::default()),
+                        seed,
+                    );
+                    *status_toast = "Added non-destructive Contour Fields & Terraces layer".into();
+                }
+                if crate::ui::mc_widgets::mc_button_ex(
+                    ui,
+                    "+ 3D Landforms",
+                    McButtonTone::Stone,
+                    egui::vec2(half, 28.0),
+                    true,
+                )
+                .on_hover_text("3D SDF Outcrops, Monoliths, Overhanging Cliffs & Natural Arches")
+                .clicked()
+                {
+                    let seed = rand::random::<u64>() % 100_000 + 1;
+                    let n = world.layers.len() + 1;
+                    world.add_layer(
+                        format!("3D Landforms #{n}"),
+                        LayerKind::GeologicalLandforms(GeologicalLandformsParams::default()),
+                        seed,
+                    );
+                    *status_toast = "Added 3D SDF Geological Landforms layer".into();
+                }
+            });
+            ui.horizontal(|ui| {
+                if crate::ui::mc_widgets::mc_button_ex(
+                    ui,
+                    "+ Grove Scatter",
+                    McButtonTone::Stone,
+                    egui::vec2(half, 28.0),
+                    true,
+                )
+                .on_hover_text("Procedural woodland & prop scatter from your Asset Library")
+                .clicked()
+                {
+                    let seed = rand::random::<u64>() % 100_000 + 1;
+                    let n = world.layers.len() + 1;
+                    world.add_layer(
+                        format!("Oak Grove #{n}"),
+                        LayerKind::GroveScatter(GroveScatterParams::default()),
+                        seed,
+                    );
+                    *status_toast = "Added non-destructive Grove Scatter layer".into();
+                }
+                if crate::ui::mc_widgets::mc_button_ex(
+                    ui,
+                    "+ Auto-Polish",
+                    McButtonTone::Emerald,
+                    egui::vec2(half, 28.0),
+                    true,
+                )
+                .on_hover_text("Smooths rough spikes and scatters natural rocks & biome foliage")
+                .clicked()
+                {
+                    let seed = rand::random::<u64>() % 100_000 + 1;
+                    let n = world.layers.len() + 1;
+                    world.add_layer(
+                        format!("Auto-Polish #{n}"),
+                        LayerKind::AutoPolish(AutoPolishParams::default()),
+                        seed,
+                    );
+                    *status_toast = "Added non-destructive Auto-Polish layer".into();
+                }
+            });
+        },
+    );
+
+    if world.layers.is_empty() {
+        mc_card(
+            ui,
+            "Active Layers",
+            Some("No layers yet. Add a layer above, or draw a River, Path, or Build Pad from the left toolbar."),
+            |_| {},
+        );
+        return;
+    }
+
+    ui.add_space(4.0);
     ui.horizontal(|ui| {
         ui.label(
-            RichText::new("World Layer Stack")
+            RichText::new(format!("Active Layers ({})", world.layers.len()))
                 .strong()
                 .color(Color32::from_rgb(130, 235, 165)),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
-                .add_enabled(!world.layers.is_empty(), egui::Button::new("Flatten"))
+            if mc_button(ui, "Bake All")
                 .on_hover_text("Bake all enabled layers permanently into the base terrain")
                 .clicked()
             {
@@ -201,87 +280,6 @@ fn draw_layers_tab(ui: &mut Ui, world: &mut TerrainWorld, status_toast: &mut Str
             }
         });
     });
-
-    ui.horizontal_wrapped(|ui| {
-        if ui
-            .small_button(RichText::new("+ Fields & Terraces").color(Color32::from_rgb(245, 215, 105)))
-            .on_hover_text("Add contour-following Rice Terraces, Wheat Fields, and Wildflowers")
-            .clicked()
-        {
-            let seed = rand::random::<u64>() % 100_000 + 1;
-            let n = world.layers.len() + 1;
-            world.add_layer(
-                format!("Fields & Terraces #{n}"),
-                LayerKind::ContourFields(ContourFieldsParams::default()),
-                seed,
-            );
-            *status_toast = "Added non-destructive Contour Fields & Terraces layer".into();
-        }
-        if ui
-            .small_button(RichText::new("+ 3D Landforms").color(Color32::from_rgb(215, 165, 255)))
-            .on_hover_text("Add 3D SDF Outcrops, Monoliths, Overhanging Cliffs & Natural Arches")
-            .clicked()
-        {
-            let seed = rand::random::<u64>() % 100_000 + 1;
-            let n = world.layers.len() + 1;
-            world.add_layer(
-                format!("3D Landforms #{n}"),
-                LayerKind::GeologicalLandforms(GeologicalLandformsParams::default()),
-                seed,
-            );
-            *status_toast = "Added 3D SDF Geological Landforms layer".into();
-        }
-        if ui
-            .small_button(RichText::new("+ Grove Scatter").color(Color32::from_rgb(130, 235, 130)))
-            .on_hover_text("Add a procedural woodland/prop grove layer from your Asset & Grove Library")
-            .clicked()
-        {
-            let seed = rand::random::<u64>() % 100_000 + 1;
-            let n = world.layers.len() + 1;
-            world.add_layer(
-                format!("Oak Grove #{n}"),
-                LayerKind::GroveScatter(GroveScatterParams::default()),
-                seed,
-            );
-            *status_toast = "Added non-destructive Grove Scatter layer".into();
-        }
-        if ui
-            .small_button(RichText::new("+ Auto-Polish").color(Color32::from_rgb(140, 220, 255)))
-            .on_hover_text("Add spike smoothing + natural rock & biome foliage scatter")
-            .clicked()
-        {
-            let seed = rand::random::<u64>() % 100_000 + 1;
-            let n = world.layers.len() + 1;
-            world.add_layer(
-                format!("Auto-Polish #{n}"),
-                LayerKind::AutoPolish(AutoPolishParams::default()),
-                seed,
-            );
-            *status_toast = "Added non-destructive Auto-Polish layer".into();
-        }
-    });
-
-    ui.label(
-        RichText::new("Toggle, reorder, or tune parametric layers non-destructively.")
-            .small()
-            .weak(),
-    );
-    ui.add_space(4.0);
-
-    if world.layers.is_empty() {
-        egui::Frame::group(ui.style())
-            .fill(Color32::from_rgb(18, 22, 29))
-            .show(ui, |ui| {
-                ui.label(
-                    RichText::new(
-                        "No layers yet. Add parametric layers above, or place a Spline River, Path, or Site Pad from the left toolbar.",
-                    )
-                    .small()
-                    .weak(),
-                );
-            });
-        return;
-    }
 
     let mut toggle_uid: Option<u64> = None;
     let mut select_uid: Option<u64> = None;
@@ -735,18 +733,94 @@ fn draw_scene_object_tab(
     state: &mut InspectorState,
     world: &mut TerrainWorld,
     brush: &mut BrushSettings,
+    camera: &mut OrbitCamera,
     status_toast: &mut String,
 ) {
+    // Subsection 1: Scene Objects list (cleanly tucked into the 3D tab instead of cluttering every tab)
+    mc_section(
+        ui,
+        "scene_objects_list",
+        &format!("Scene Objects ({})", world.scene_objects.len()),
+        Some("Click any placed 3D model or schematic to focus, move, rotate, or edit"),
+        true,
+        |ui| {
+            if world.scene_objects.is_empty() {
+                ui.label(
+                    RichText::new(
+                        "No 3D models placed yet. Open 'Assets' or pick '3D Model / Select' to place .obj / .glb / .schem models.",
+                    )
+                    .small()
+                    .weak(),
+                );
+            } else {
+                let mut select_uid: Option<u64> = None;
+                let mut toggle_vis: Option<u64> = None;
+                let mut delete_uid: Option<u64> = None;
+                let mut focus_pos: Option<Vec3> = None;
+
+                egui::ScrollArea::vertical()
+                    .id_salt("scene_outliner_scroll")
+                    .max_height(145.0)
+                    .show(ui, |ui| {
+                        for sobj in &world.scene_objects {
+                            let selected = world.selected_scene_uid == Some(sobj.uid);
+                            ui.horizontal(|ui| {
+                                let eye_txt = if sobj.visible { "👁" } else { "○" };
+                                if ui.small_button(eye_txt).clicked() {
+                                    toggle_vis = Some(sobj.uid);
+                                }
+                                if ui.selectable_label(selected, &sobj.name).clicked() {
+                                    select_uid = Some(sobj.uid);
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("×").on_hover_text("Delete").clicked() {
+                                            delete_uid = Some(sobj.uid);
+                                        }
+                                        if ui
+                                            .small_button("◎")
+                                            .on_hover_text("Focus Camera")
+                                            .clicked()
+                                        {
+                                            focus_pos = Some(Vec3::from_array(sobj.position));
+                                        }
+                                    },
+                                );
+                            });
+                        }
+                    });
+
+                if let Some(uid) = select_uid {
+                    world.selected_scene_uid = Some(uid);
+                }
+                if let Some(uid) = toggle_vis {
+                    if let Some(o) = world.scene_objects.iter_mut().find(|o| o.uid == uid) {
+                        o.visible = !o.visible;
+                        world.objects_revision += 1;
+                    }
+                }
+                if let Some(uid) = delete_uid {
+                    world.push_undo_snapshot();
+                    world.scene_objects.retain(|o| o.uid != uid);
+                    if world.selected_scene_uid == Some(uid) {
+                        world.selected_scene_uid = None;
+                        brush.mode = EditorMode::ObjectMode;
+                    }
+                    world.objects_revision += 1;
+                    *status_toast = "Removed object from scene".into();
+                }
+                if let Some(p) = focus_pos {
+                    camera.target = p + Vec3::new(0.0, 6.0, 0.0);
+                    camera.distance = camera.distance.min(72.0);
+                }
+            }
+        },
+    );
+
     let Some(uid) = world.selected_scene_uid else {
-        ui.label(
-            RichText::new(
-                "Select a 3D model or schematic in the Outliner (or click it in the 3D viewport) to move, rotate, scale, remap blocks, or press Tab to edit its voxels directly.",
-            )
-            .weak(),
-        );
         return;
     };
-
     let Some(idx) = world.scene_objects.iter().position(|o| o.uid == uid) else {
         return;
     };
@@ -756,25 +830,29 @@ fn draw_scene_object_tab(
     let mut duplicate = false;
     let mut bake = false;
 
-    // Mode toggle banner (Blender Object Mode vs Tab Edit Mode!)
-    ui.group(|ui| {
-        ui.horizontal(|ui| {
+    // Subsection 2: Transform & Voxel Edit Mode
+    mc_section(
+        ui,
+        "scene_obj_transform",
+        "Selected Model Transform",
+        Some("Use G / R / S hotkeys in the viewport, or adjust values directly below"),
+        true,
+        |ui| {
             let in_edit = brush.mode == EditorMode::EditMode;
-            if ui
-                .button(
-                    RichText::new(if in_edit {
-                        "Exit Edit Mode (Tab)"
-                    } else {
-                        "Enter Voxel Edit Mode (Tab)"
-                    })
-                    .strong()
-                    .color(if in_edit {
-                        Color32::from_rgb(255, 200, 95)
-                    } else {
-                        Color32::from_rgb(130, 235, 165)
-                    }),
-                )
-                .clicked()
+            if mc_button_full(
+                ui,
+                if in_edit {
+                    "Exit Voxel Edit Mode (Tab)"
+                } else {
+                    "Enter Voxel Edit Mode (Tab)"
+                },
+                if in_edit {
+                    McButtonTone::Selected
+                } else {
+                    McButtonTone::Emerald
+                },
+            )
+            .clicked()
             {
                 brush.mode = if in_edit {
                     EditorMode::ObjectMode
@@ -782,111 +860,125 @@ fn draw_scene_object_tab(
                     EditorMode::EditMode
                 };
             }
-        });
-    });
+            ui.add_space(4.0);
 
-    ui.add_space(4.0);
-    {
-        let obj = &mut world.scene_objects[idx];
-        ui.horizontal(|ui| {
-            ui.label("Name:");
-            ui.text_edit_singleline(&mut obj.name);
-        });
-
-        ui.add_space(4.0);
-        ui.label(RichText::new("Transform (Position / Rotation / Scale)").strong());
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Pos").strong());
-            ui.label(RichText::new("X").color(Color32::from_rgb(245, 100, 100)));
-            changed |= ui
-                .add(egui::DragValue::new(&mut obj.position[0]).speed(0.5))
-                .changed();
-            ui.label(RichText::new("Y").color(Color32::from_rgb(110, 235, 120)));
-            changed |= ui
-                .add(egui::DragValue::new(&mut obj.position[1]).speed(0.5))
-                .changed();
-            ui.label(RichText::new("Z").color(Color32::from_rgb(110, 165, 250)));
-            changed |= ui
-                .add(egui::DragValue::new(&mut obj.position[2]).speed(0.5))
-                .changed();
-        });
-
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Rot°").strong());
-            ui.label("X");
-            changed |= ui
-                .add(egui::DragValue::new(&mut obj.rotation_deg[0]).speed(1.5).range(-180.0..=180.0))
-                .changed();
-            ui.label("Y");
-            changed |= ui
-                .add(egui::DragValue::new(&mut obj.rotation_deg[1]).speed(1.5).range(-180.0..=180.0))
-                .changed();
-            ui.label("Z");
-            changed |= ui
-                .add(egui::DragValue::new(&mut obj.rotation_deg[2]).speed(1.5).range(-180.0..=180.0))
-                .changed();
-        });
-        ui.horizontal(|ui| {
-            if ui.small_button("Yaw -90°").clicked() {
-                obj.rotation_deg[1] = (obj.rotation_deg[1] - 90.0).rem_euclid(360.0);
-                changed = true;
-            }
-            if ui.small_button("Yaw +90°").clicked() {
-                obj.rotation_deg[1] = (obj.rotation_deg[1] + 90.0).rem_euclid(360.0);
-                changed = true;
-            }
-            if ui.small_button("Reset Rot").clicked() {
-                obj.rotation_deg = [0.0, 0.0, 0.0];
-                changed = true;
-            }
-        });
-
-        ui.checkbox(&mut state.uniform_scale_lock, "Uniform Scale");
-        if state.uniform_scale_lock {
-            let mut uni = obj.scale[0];
-            if ui
-                .add(egui::Slider::new(&mut uni, 0.2..=5.0).text("Scale"))
-                .changed()
-            {
-                obj.scale = [uni, uni, uni];
-                changed = true;
-            }
-        } else {
+            let obj = &mut world.scene_objects[idx];
             ui.horizontal(|ui| {
-                ui.label("Scale");
+                ui.label("Name:");
+                ui.text_edit_singleline(&mut obj.name);
+            });
+
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Pos").strong());
+                ui.label(RichText::new("X").color(Color32::from_rgb(245, 110, 110)));
                 changed |= ui
-                    .add(egui::DragValue::new(&mut obj.scale[0]).speed(0.05).range(0.1..=6.0))
+                    .add(egui::DragValue::new(&mut obj.position[0]).speed(0.5))
                     .changed();
+                ui.label(RichText::new("Y").color(Color32::from_rgb(110, 235, 120)));
                 changed |= ui
-                    .add(egui::DragValue::new(&mut obj.scale[1]).speed(0.05).range(0.1..=6.0))
+                    .add(egui::DragValue::new(&mut obj.position[1]).speed(0.5))
                     .changed();
+                ui.label(RichText::new("Z").color(Color32::from_rgb(110, 165, 250)));
                 changed |= ui
-                    .add(egui::DragValue::new(&mut obj.scale[2]).speed(0.05).range(0.1..=6.0))
+                    .add(egui::DragValue::new(&mut obj.position[2]).speed(0.5))
                     .changed();
             });
-        }
 
-        ui.horizontal(|ui| {
-            changed |= ui.checkbox(&mut obj.mirror_x, "Mirror X").changed();
-            changed |= ui.checkbox(&mut obj.mirror_z, "Mirror Z").changed();
-        });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Rot°").strong());
+                ui.label("X");
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut obj.rotation_deg[0])
+                            .speed(1.5)
+                            .range(-180.0..=180.0),
+                    )
+                    .changed();
+                ui.label("Y");
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut obj.rotation_deg[1])
+                            .speed(1.5)
+                            .range(-180.0..=180.0),
+                    )
+                    .changed();
+                ui.label("Z");
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut obj.rotation_deg[2])
+                            .speed(1.5)
+                            .range(-180.0..=180.0),
+                    )
+                    .changed();
+            });
+            ui.horizontal(|ui| {
+                if mc_button(ui, "Yaw -90°").clicked() {
+                    obj.rotation_deg[1] = (obj.rotation_deg[1] - 90.0).rem_euclid(360.0);
+                    changed = true;
+                }
+                if mc_button(ui, "Yaw +90°").clicked() {
+                    obj.rotation_deg[1] = (obj.rotation_deg[1] + 90.0).rem_euclid(360.0);
+                    changed = true;
+                }
+                if mc_button(ui, "Reset").clicked() {
+                    obj.rotation_deg = [0.0, 0.0, 0.0];
+                    changed = true;
+                }
+            });
 
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            if ui.button("Snap to Ground").clicked() {
-                snap_to_ground = true;
+            ui.checkbox(&mut state.uniform_scale_lock, "Uniform Scale");
+            if state.uniform_scale_lock {
+                let mut uni = obj.scale[0];
+                if mc_slider_f32(ui, &mut uni, 0.2..=5.0, "Scale", 2, "×").changed() {
+                    obj.scale = [uni, uni, uni];
+                    changed = true;
+                }
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label("Scale");
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut obj.scale[0])
+                                .speed(0.05)
+                                .range(0.1..=6.0),
+                        )
+                        .changed();
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut obj.scale[1])
+                                .speed(0.05)
+                                .range(0.1..=6.0),
+                        )
+                        .changed();
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut obj.scale[2])
+                                .speed(0.05)
+                                .range(0.1..=6.0),
+                        )
+                        .changed();
+                });
             }
-            if ui.button("Duplicate").clicked() {
-                duplicate = true;
-            }
-            if ui
-                .button(RichText::new("Bake to World").color(Color32::from_rgb(245, 198, 120)))
-                .clicked()
-            {
-                bake = true;
-            }
-        });
-    }
+
+            ui.horizontal(|ui| {
+                changed |= ui.checkbox(&mut obj.mirror_x, "Mirror X").changed();
+                changed |= ui.checkbox(&mut obj.mirror_z, "Mirror Z").changed();
+            });
+
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if mc_button(ui, "Snap Ground").clicked() {
+                    snap_to_ground = true;
+                }
+                if mc_button(ui, "Duplicate").clicked() {
+                    duplicate = true;
+                }
+                if mc_button(ui, "Bake").clicked() {
+                    bake = true;
+                }
+            });
+        },
+    );
 
     if snap_to_ground {
         let px = world.scene_objects[idx].position[0];
@@ -917,49 +1009,56 @@ fn draw_scene_object_tab(
         return;
     }
 
-    // Live Block Material Remapper (swap any block in the 3D model cleanly!)
-    ui.separator();
-    ui.label(RichText::new("Block Material Remapper").strong());
+    // Subsection 3: Block Material Remapper (collapsed by default for cleanliness)
     let unique_blocks = world.scene_objects[idx].unique_block_ids(&world.objects);
     let all_blocks = builtin_blocks();
-    for orig_blk in unique_blocks.into_iter().take(12) {
-        let current_target = world.scene_objects[idx]
-            .block_remaps
-            .get(&orig_blk)
-            .cloned()
-            .unwrap_or_else(|| orig_blk.clone());
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(orig_blk.trim_start_matches("minecraft:"))
-                    .small()
-                    .weak(),
-            );
-            ui.label("→");
-            egui::ComboBox::from_id_salt(format!("remap_{uid}_{orig_blk}"))
-                .width(120.0)
-                .selected_text(current_target.trim_start_matches("minecraft:"))
-                .show_ui(ui, |ui| {
-                    for bdef in all_blocks {
-                        if bdef.id == "minecraft:air" {
-                            continue;
-                        }
-                        if ui
-                            .selectable_label(current_target == bdef.id, &bdef.display_name)
-                            .clicked()
-                        {
-                            if bdef.id == orig_blk {
-                                world.scene_objects[idx].block_remaps.remove(&orig_blk);
-                            } else {
-                                world.scene_objects[idx]
-                                    .block_remaps
-                                    .insert(orig_blk.clone(), bdef.id.clone());
+    mc_section(
+        ui,
+        "scene_obj_remap",
+        "Block Material Remapper",
+        Some("Swap any block type in this 3D model without re-importing"),
+        false,
+        |ui| {
+            for orig_blk in unique_blocks.into_iter().take(12) {
+                let current_target = world.scene_objects[idx]
+                    .block_remaps
+                    .get(&orig_blk)
+                    .cloned()
+                    .unwrap_or_else(|| orig_blk.clone());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(orig_blk.trim_start_matches("minecraft:"))
+                            .small()
+                            .weak(),
+                    );
+                    ui.label("→");
+                    egui::ComboBox::from_id_salt(format!("remap_{uid}_{orig_blk}"))
+                        .width(120.0)
+                        .selected_text(current_target.trim_start_matches("minecraft:"))
+                        .show_ui(ui, |ui| {
+                            for bdef in all_blocks {
+                                if bdef.id == "minecraft:air" {
+                                    continue;
+                                }
+                                if ui
+                                    .selectable_label(current_target == bdef.id, &bdef.display_name)
+                                    .clicked()
+                                {
+                                    if bdef.id == orig_blk {
+                                        world.scene_objects[idx].block_remaps.remove(&orig_blk);
+                                    } else {
+                                        world.scene_objects[idx]
+                                            .block_remaps
+                                            .insert(orig_blk.clone(), bdef.id.clone());
+                                    }
+                                    changed = true;
+                                }
                             }
-                            changed = true;
-                        }
-                    }
+                        });
                 });
-        });
-    }
+            }
+        },
+    );
 
     if changed {
         world.objects_revision += 1;
@@ -1128,153 +1227,188 @@ fn draw_world_ocean_tab(
     ui: &mut Ui,
     state: &mut InspectorState,
     world: &mut TerrainWorld,
-    camera: &mut OrbitCamera,
     status_toast: &mut String,
-) {
-    ui.group(|ui| {
-        ui.label(RichText::new("Ocean & Water Table (WorldPainter Style)").strong());
-        if ui
-            .checkbox(
-                &mut world.auto_ocean,
-                "Auto-fill Ocean below Sea Level",
-            )
-            .changed()
-        {
-            let lvl = if world.auto_ocean { world.sea_level } else { -64.0 };
-            world.base_water_levels.fill(lvl);
-            world.recompose_layers();
-        }
-        if ui
-            .add(egui::Slider::new(&mut world.sea_level, -32.0..=160.0).text("Sea Level Y"))
-            .changed()
-        {
-            if world.auto_ocean {
-                world.base_water_levels.fill(world.sea_level);
-            }
-            world.recompose_layers();
-        }
-    });
+) -> InspectorAction {
+    let mut action = InspectorAction::None;
 
-    ui.add_space(6.0);
-    ui.group(|ui| {
-        ui.label(RichText::new("Quick Terrain Generator").strong());
-        egui::ComboBox::from_label("Preset")
-            .selected_text(state.gen_preset.label())
-            .show_ui(ui, |ui| {
-                for &p in TerrainPreset::all() {
-                    ui.selectable_value(&mut state.gen_preset, p, p.label());
+    mc_section(
+        ui,
+        "world_generator_card",
+        "World Size & Terrain Generator",
+        Some("Pick a starting template and drag the power-of-two size slider up to 32,768×32,768"),
+        true,
+        |ui| {
+            egui::ComboBox::from_label("Template")
+                .selected_text(state.gen_preset.label())
+                .show_ui(ui, |ui| {
+                    for &p in TerrainPreset::all() {
+                        ui.selectable_value(&mut state.gen_preset, p, p.label());
+                    }
+                });
+            ui.add_space(4.0);
+            mc_world_size_pow2_slider(ui, &mut state.gen_size);
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label("Seed:");
+                ui.add(egui::DragValue::new(&mut state.gen_seed));
+                if mc_button(ui, "Random").clicked() {
+                    state.gen_seed = rand::random::<u32>() % 100_000;
                 }
             });
-        world_size_pow2_slider(ui, &mut state.gen_size);
-        ui.horizontal(|ui| {
-            ui.label("Seed:");
-            ui.add(egui::DragValue::new(&mut state.gen_seed));
-            if ui.button("Random").clicked() {
-                state.gen_seed = rand::random::<u32>() % 100_000;
+            ui.add_space(4.0);
+            if mc_button_full(ui, "Generate Terrain", McButtonTone::Emerald).clicked() {
+                action = InspectorAction::GenerateWorld {
+                    target_blocks: state.gen_size,
+                    preset: state.gen_preset,
+                    seed: state.gen_seed,
+                    sea_level: world.sea_level,
+                    auto_ocean: world.auto_ocean,
+                    default_biome: state.gen_preset.recommended_biome(),
+                };
             }
-        });
-        if ui
-            .button(RichText::new("Generate Terrain").color(Color32::from_rgb(130, 235, 165)))
-            .clicked()
-        {
-            let auto_ocean = world.auto_ocean;
-            let sea = world.sea_level;
-            let rec_biome = state.gen_preset.recommended_biome();
-            let (target_grid, target_scale) = world_grid_and_scale(state.gen_size);
-            if target_grid != world.width
-                || target_grid != world.depth
-                || target_scale != world.world_scale
+        },
+    );
+
+    mc_section(
+        ui,
+        "world_ocean_card",
+        "Ocean & Water Level",
+        Some("Lower terrain below Sea Level to automatically create coastlines and oceans"),
+        true,
+        |ui| {
+            if ui
+                .checkbox(&mut world.auto_ocean, "Auto-fill Ocean below Sea Level")
+                .changed()
             {
-                *world = TerrainWorld::new_sized(
-                    state.gen_size,
-                    state.gen_preset,
-                    state.gen_seed,
-                    sea,
-                    auto_ocean,
-                    rec_biome,
-                );
-                camera.set_perspective_preset(world.width, world.depth);
-            } else {
-                world.push_undo_snapshot();
-                world.base_heights =
-                    generate_heightfield(world.width, world.depth, state.gen_preset, state.gen_seed);
-                world
-                    .base_water_levels
-                    .fill(if auto_ocean { sea } else { -64.0 });
-                world.base_biomes.fill(rec_biome);
-                world.base_painted_blocks.fill(None);
-                world.base_voxel_edits.clear();
-                world.base_placed_objects.clear();
+                let lvl = if world.auto_ocean {
+                    world.sea_level
+                } else {
+                    -64.0
+                };
+                world.base_water_levels.fill(lvl);
                 world.recompose_layers();
             }
-            *status_toast = format!(
-                "Generated {} ({}×{} blocks)",
-                state.gen_preset.label(),
-                world.world_block_width(),
-                world.world_block_depth()
-            );
-        }
-    });
+            ui.add_space(2.0);
+            if mc_slider_f32(ui, &mut world.sea_level, -32.0..=160.0, "Sea Level Y", 0, "").changed()
+            {
+                if world.auto_ocean {
+                    world.base_water_levels.fill(world.sea_level);
+                }
+                world.recompose_layers();
+            }
+        },
+    );
 
-    ui.add_space(6.0);
-    ui.group(|ui| {
-        ui.label(RichText::new("Physical Erosion").strong());
-        ui.add(egui::Slider::new(&mut state.hydraulic_droplets, 5_000..=100_000).text("Droplets"));
-        if ui.button("Run Hydraulic Erosion").clicked() {
-            world.push_undo_snapshot();
-            let params = ErosionParams {
-                droplets: state.hydraulic_droplets,
-                seed: rand::random(),
-                ..Default::default()
-            };
-            apply_hydraulic_erosion(&mut world.base_heights, world.width, world.depth, params, None);
-            world.recompose_layers();
-            *status_toast = format!("Simulated {} hydraulic droplets", state.hydraulic_droplets);
-        }
-        ui.add(egui::Slider::new(&mut state.thermal_iterations, 2..=30).text("Thermal Passes"));
-        if ui.button("Run Thermal Erosion").clicked() {
-            world.push_undo_snapshot();
-            apply_thermal_erosion(
-                &mut world.base_heights,
-                world.width,
-                world.depth,
-                state.thermal_iterations,
-                0.85,
-                0.32,
+    mc_section(
+        ui,
+        "world_erosion_card",
+        "Natural Erosion",
+        Some("Simulate realistic rainfall valleys and talus slopes across the whole map"),
+        false,
+        |ui| {
+            mc_slider_usize(
+                ui,
+                &mut state.hydraulic_droplets,
+                5_000..=100_000,
+                "Hydraulic Droplets",
+                "",
             );
-            world.recompose_layers();
-            *status_toast = format!("Applied {} thermal erosion passes", state.thermal_iterations);
-        }
-    });
+            ui.add_space(2.0);
+            if mc_button_full(ui, "Run Hydraulic Erosion", McButtonTone::Stone).clicked() {
+                action = InspectorAction::RunHydraulicErosion {
+                    droplets: state.hydraulic_droplets,
+                };
+            }
+            ui.add_space(6.0);
+            mc_slider_usize(
+                ui,
+                &mut state.thermal_iterations,
+                2..=30,
+                "Thermal Passes",
+                "",
+            );
+            ui.add_space(2.0);
+            if mc_button_full(ui, "Run Thermal Erosion", McButtonTone::Stone).clicked() {
+                action = InspectorAction::RunThermalErosion {
+                    passes: state.thermal_iterations,
+                };
+            }
+        },
+    );
 
-    ui.add_space(6.0);
-    ui.group(|ui| {
-        ui.label(RichText::new("Cleanup").strong());
-        if ui.button("Clear Base Voxel Edits").clicked() {
-            world.push_undo_snapshot();
-            world.base_voxel_edits.clear();
-            world.recompose_layers();
-            *status_toast = "Cleared base 3D voxel edits".into();
-        }
-        if ui.button("Reset Painted Blocks").clicked() {
-            world.push_undo_snapshot();
-            world.base_painted_blocks.fill(None);
-            world.recompose_layers();
-            *status_toast = "Restored rule-based auto-texturing".into();
-        }
-        if ui
-            .button(format!("Clear Base Props ({})", world.base_placed_objects.len()))
+    mc_section(
+        ui,
+        "world_cleanup_card",
+        "Reset & Cleanup",
+        Some("Clear manual edits without resetting your sculpted heightmap"),
+        false,
+        |ui| {
+            if mc_button_full(ui, "Clear Base Voxel Edits", McButtonTone::Stone).clicked() {
+                world.push_undo_snapshot();
+                world.base_voxel_edits.clear();
+                world.recompose_layers();
+                *status_toast = "Cleared base 3D voxel edits".into();
+            }
+            if mc_button_full(ui, "Reset Painted Blocks", McButtonTone::Stone).clicked() {
+                world.push_undo_snapshot();
+                world.base_painted_blocks.fill(None);
+                world.recompose_layers();
+                *status_toast = "Restored rule-based auto-texturing".into();
+            }
+            if mc_button_full(
+                ui,
+                &format!("Clear Scattered Props ({})", world.base_placed_objects.len()),
+                McButtonTone::Danger,
+            )
             .clicked()
-        {
-            world.push_undo_snapshot();
-            world.base_placed_objects.clear();
-            world.recompose_layers();
-            *status_toast = "Cleared base scattered props".into();
-        }
-    });
+            {
+                world.push_undo_snapshot();
+                world.base_placed_objects.clear();
+                world.recompose_layers();
+                *status_toast = "Cleared base scattered props".into();
+            }
+        },
+    );
+
+    action
 }
 
-fn draw_view_textures_tab(
+/// Sync the 8-block pixel-art swatch preview strip whenever the texture atlas changes.
+fn ensure_texture_preview_swatches(
+    ctx: &egui::Context,
+    state: &mut InspectorState,
+    atlas: &MinecraftTextureAtlas,
+) {
+    if state.preview_atlas_rev == atlas.revision && !state.preview_tiles.is_empty() {
+        return;
+    }
+    state.preview_tiles.clear();
+    let sample_tiles = [
+        ("Grass", "grass_block_side"),
+        ("Stone", "stone"),
+        ("Cobble", "cobblestone"),
+        ("Planks", "oak_planks"),
+        ("Log", "oak_log"),
+        ("Sand", "sand"),
+        ("Bricks", "bricks"),
+        ("Water", "water_still"),
+    ];
+    for (label, tile_name) in sample_tiles {
+        if let Some(rgba) = atlas.extract_tile_rgba(tile_name) {
+            let img = ColorImage::from_rgba_unmultiplied([16, 16], &rgba);
+            let handle = ctx.load_texture(
+                format!("tex_preview_{tile_name}_{}", atlas.revision),
+                img,
+                TextureOptions::NEAREST,
+            );
+            state.preview_tiles.push((label.to_string(), handle));
+        }
+    }
+    state.preview_atlas_rev = atlas.revision;
+}
+
+/// Reusable Settings contents (rendered inside both the right Inspector `Settings` tab and the top-bar Settings window).
+pub fn draw_settings_contents(
     ui: &mut Ui,
     state: &mut InspectorState,
     world: &mut TerrainWorld,
@@ -1282,146 +1416,234 @@ fn draw_view_textures_tab(
     atlas: &mut MinecraftTextureAtlas,
     status_toast: &mut String,
 ) {
-    ui.group(|ui| {
-        ui.label(RichText::new("Minecraft Block Textures").strong());
-        ui.label(RichText::new(&atlas.source_label).small().color(Color32::from_rgb(130, 235, 165)));
-        if ui.button("Auto-Load Installed Minecraft Vanilla .jar").clicked() {
-            match atlas.try_load_installed_minecraft() {
-                Ok(n) => *status_toast = format!("Loaded {n} authentic vanilla Minecraft textures!"),
-                Err(e) => *status_toast = e,
-            }
-        }
-        if ui.button("Load Resource Pack (.zip / .jar)...").clicked() {
-            if let Some(path) = rfd::FileDialog::new()
-                .add_filter("Minecraft Jar or Resource Pack", &["jar", "zip"])
-                .pick_file()
-            {
-                match atlas.load_from_zip_or_jar(&path) {
-                    Ok(n) => *status_toast = format!("Loaded {n} textures from {}", path.display()),
-                    Err(e) => *status_toast = format!("Texture load failed: {e}"),
-                }
-            }
-        }
-    });
+    if !state.packs_scanned {
+        state.detected_resource_packs = detect_minecraft_resource_packs();
+        state.packs_scanned = true;
+    }
+    ensure_texture_preview_swatches(ui.ctx(), state, atlas);
 
-    ui.add_space(6.0);
-    ui.group(|ui| {
-        ui.label(RichText::new("Atmosphere & Weather Preview").strong());
-        egui::ComboBox::from_label("Weather")
-            .selected_text(world.weather_mode.label())
-            .show_ui(ui, |ui| {
-                for &w in WeatherMode::all() {
-                    ui.selectable_value(&mut world.weather_mode, w, w.label());
+    // Subsection 1: Custom Minecraft Resource Pack / Texture Pack Upload
+    mc_section(
+        ui,
+        "settings_texture_pack",
+        "Minecraft Texture Pack (Resource Pack)",
+        Some("Upload any Minecraft Java resource pack (.zip, unzipped folder, or client .jar)"),
+        true,
+        |ui| {
+            ui.label(
+                RichText::new(format!("Active: {}", atlas.source_label))
+                    .small()
+                    .color(Color32::from_rgb(130, 235, 165)),
+            );
+            ui.add_space(4.0);
+
+            // Live 8-tile crisp pixel-art swatch strip so the user sees their pack immediately!
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
+                for (label, handle) in &state.preview_tiles {
+                    ui.add(
+                        egui::Image::new((handle.id(), egui::vec2(26.0, 26.0)))
+                            .rounding(egui::Rounding::same(2.0)),
+                    )
+                    .on_hover_text(label);
                 }
             });
-    });
 
-    ui.add_space(6.0);
-    ui.group(|ui| {
-        ui.label(RichText::new("3D Visualization Overlay").strong());
-        for mode in [
-            ViewportOverlay::MinecraftBlocks,
-            ViewportOverlay::SlopeHeatmap,
-            ViewportOverlay::HeightContour,
-            ViewportOverlay::BiomeMap,
-        ] {
-            if ui.selectable_label(world.overlay == mode, mode.label()).clicked() {
-                world.overlay = mode;
-                world.mark_all_dirty();
+            ui.add_space(6.0);
+            if mc_button_full(
+                ui,
+                "Upload Texture Pack (.zip / .jar)...",
+                McButtonTone::Emerald,
+            )
+            .clicked()
+            {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Minecraft Resource Pack or Client Jar", &["zip", "jar"])
+                    .pick_file()
+                {
+                    match atlas.load_resource_pack(&path) {
+                        Ok(n) => {
+                            *status_toast =
+                                format!("Loaded {n} custom textures from {}", path.display())
+                        }
+                        Err(e) => *status_toast = format!("Texture pack error: {e}"),
+                    }
+                }
             }
-        }
-    });
 
-    ui.add_space(6.0);
-    ui.group(|ui| {
-        ui.label(RichText::new("Viewport Overlays & Sun").strong());
-        ui.checkbox(&mut state.show_water, "Render Water");
-        ui.checkbox(&mut state.show_chunk_grid, "Show 16×16 Chunk Grid");
-        ui.checkbox(&mut state.show_wireframe, "Wireframe Mesh");
-        ui.add(egui::Slider::new(&mut state.sun_azimuth_deg, 0.0..=360.0).text("Sun Azimuth °"));
-        ui.add(egui::Slider::new(&mut state.sun_elevation_deg, 10.0..=88.0).text("Sun Altitude °"));
-    });
+            if mc_button_full(ui, "Upload Unzipped Texture Pack Folder...", McButtonTone::Stone)
+                .clicked()
+            {
+                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                    match atlas.load_resource_pack(&dir) {
+                        Ok(n) => {
+                            *status_toast =
+                                format!("Loaded {n} custom textures from {}", dir.display())
+                        }
+                        Err(e) => *status_toast = format!("Texture pack error: {e}"),
+                    }
+                }
+            }
 
-    ui.add_space(6.0);
-    ui.group(|ui| {
-        ui.label(RichText::new("Camera Presets").strong());
-        if ui.button("3D Perspective").clicked() {
-            camera.set_perspective_preset(world.width, world.depth);
-        }
-        if ui.button("Top-Down Map").clicked() {
-            camera.set_top_down_preset(world.width, world.depth);
-        }
-        if ui.button("Low Horizon").clicked() {
-            camera.set_cinematic_low_preset(world.width, world.depth);
-        }
-    });
+            ui.horizontal(|ui| {
+                if mc_button(ui, "Auto-Load Vanilla .jar").clicked() {
+                    match atlas.try_load_installed_minecraft() {
+                        Ok(n) => {
+                            *status_toast =
+                                format!("Loaded {n} authentic vanilla Minecraft textures!")
+                        }
+                        Err(e) => *status_toast = e,
+                    }
+                }
+                if mc_button(ui, "Reset Built-in").clicked() {
+                    atlas.reset_to_builtin();
+                    *status_toast = "Restored built-in 16×16 Minecraft pixel atlas".into();
+                }
+            });
+
+            // Auto-detected packs from `.minecraft/resourcepacks/`
+            if !state.detected_resource_packs.is_empty() {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Detected in .minecraft/resourcepacks")
+                            .small()
+                            .strong(),
+                    );
+                    if ui.small_button("Refresh").clicked() {
+                        state.detected_resource_packs = detect_minecraft_resource_packs();
+                    }
+                });
+                let packs = state.detected_resource_packs.clone();
+                for pack_path in packs.iter().take(6) {
+                    let pname = pack_path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Pack");
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(pname).small());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Apply").clicked() {
+                                match atlas.load_resource_pack(pack_path) {
+                                    Ok(n) => {
+                                        *status_toast = format!("Loaded {n} textures from {pname}")
+                                    }
+                                    Err(e) => *status_toast = format!("Texture pack error: {e}"),
+                                }
+                            }
+                        });
+                    });
+                }
+            }
+
+            ui.add_space(3.0);
+            ui.label(
+                RichText::new(
+                    "Tip: You can also drag & drop any Minecraft Resource Pack .zip straight onto the 3D viewport.",
+                )
+                .small()
+                .weak(),
+            );
+        },
+    );
+
+    // Subsection 2: Atmosphere, Overlay & Sun Lighting
+    mc_section(
+        ui,
+        "settings_display_sun",
+        "Display, Weather & Sun",
+        Some("Switch map overlays, preview biome weather, or adjust sun angle"),
+        true,
+        |ui| {
+            egui::ComboBox::from_label("Weather Preview")
+                .selected_text(world.weather_mode.label())
+                .show_ui(ui, |ui| {
+                    for &w in WeatherMode::all() {
+                        ui.selectable_value(&mut world.weather_mode, w, w.label());
+                    }
+                });
+
+            ui.add_space(4.0);
+            ui.label(RichText::new("3D Map View").small().strong());
+            let half = ((ui.available_width() - 6.0) * 0.5).max(80.0);
+            let modes = [
+                ViewportOverlay::MinecraftBlocks,
+                ViewportOverlay::SlopeHeatmap,
+                ViewportOverlay::HeightContour,
+                ViewportOverlay::BiomeMap,
+            ];
+            for row in modes.chunks(2) {
+                ui.horizontal(|ui| {
+                    for &mode in row {
+                        let tone = if world.overlay == mode {
+                            McButtonTone::Selected
+                        } else {
+                            McButtonTone::Stone
+                        };
+                        if crate::ui::mc_widgets::mc_button_ex(
+                            ui,
+                            mode.label(),
+                            tone,
+                            egui::vec2(half, 26.0),
+                            true,
+                        )
+                        .clicked()
+                        {
+                            world.overlay = mode;
+                            world.mark_all_dirty();
+                        }
+                    }
+                });
+            }
+
+            ui.add_space(4.0);
+            ui.checkbox(&mut state.show_water, "Render Water Surface");
+            ui.checkbox(&mut state.show_chunk_grid, "Show 16×16 Chunk Grid");
+            ui.checkbox(&mut state.show_wireframe, "Wireframe Mesh");
+            ui.add_space(4.0);
+            mc_slider_f32(
+                ui,
+                &mut state.sun_azimuth_deg,
+                0.0..=360.0,
+                "Sun Azimuth",
+                0,
+                "°",
+            );
+            mc_slider_f32(
+                ui,
+                &mut state.sun_elevation_deg,
+                10.0..=88.0,
+                "Sun Altitude",
+                0,
+                "°",
+            );
+        },
+    );
+
+    // Subsection 3: Camera Shortcuts
+    mc_section(
+        ui,
+        "settings_camera_views",
+        "Camera Shortcuts",
+        Some("Snap the 3D viewport camera to common map-making angles"),
+        false,
+        |ui| {
+            if mc_button_full(ui, "3D Perspective", McButtonTone::Stone).clicked() {
+                camera.set_perspective_preset(world.width, world.depth);
+            }
+            if mc_button_full(ui, "Top-Down Map View", McButtonTone::Stone).clicked() {
+                camera.set_top_down_preset(world.width, world.depth);
+            }
+            if mc_button_full(ui, "Low Horizon View", McButtonTone::Stone).clicked() {
+                camera.set_cinematic_low_preset(world.width, world.depth);
+            }
+        },
+    );
 }
 
 /// Power-of-two snapping world size slider (`128 × 128` up to `32,768 × 32,768`).
-/// Dragging snaps evenly across every power of two (`128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768`),
-/// and typing any number (e.g. `30000`, `30k`, or `3500`) automatically snaps to the closest power of two.
 pub fn world_size_pow2_slider(ui: &mut Ui, size: &mut usize) -> bool {
-    *size = snap_world_size_pow2(*size);
-    let mut exp = (*size)
-        .trailing_zeros()
-        .clamp(MIN_WORLD_SIZE_EXP, MAX_WORLD_SIZE_EXP);
-    let resp = ui.add(
-        egui::Slider::new(&mut exp, MIN_WORLD_SIZE_EXP..=MAX_WORLD_SIZE_EXP)
-            .step_by(1.0)
-            .custom_formatter(|v, _| {
-                let sz = 1usize
-                    << (v.round() as u32).clamp(MIN_WORLD_SIZE_EXP, MAX_WORLD_SIZE_EXP);
-                format!("{sz} × {sz}")
-            })
-            .custom_parser(|s| {
-                let trimmed = s.trim().to_ascii_lowercase();
-                let first = trimmed
-                    .split(|c: char| c == '×' || c == 'x' || c.is_whitespace())
-                    .next()
-                    .unwrap_or("");
-                let (num_str, mult) = if let Some(stripped) = first.strip_suffix('k') {
-                    (stripped, 1000.0_f64)
-                } else {
-                    (first, 1.0_f64)
-                };
-                let cleaned: String = num_str
-                    .chars()
-                    .filter(|c| c.is_ascii_digit() || *c == '.')
-                    .collect();
-                let parsed = cleaned.parse::<f64>().ok()?;
-                let blocks = (parsed * mult).round().max(0.0) as usize;
-                let snapped = snap_world_size_pow2(blocks);
-                Some(snapped.trailing_zeros() as f64)
-            })
-            .text("World Size"),
-    );
-    let new_size = 1usize << exp;
-    let changed = new_size != *size;
-    *size = new_size;
-
-    let (grid, scale) = world_grid_and_scale(*size);
-    let chunks_side = (*size + 15) / 16;
-    let regions_side = (chunks_side + 31) / 32;
-    let total_regions = regions_side * regions_side;
-    let scale_note = if scale == 1 {
-        "1:1 native live voxel grid".to_string()
-    } else {
-        format!("{grid}×{grid} live edit grid @ {scale}× export scale")
-    };
-    ui.label(
-        RichText::new(format!(
-            "{}×{} blocks • {}×{} chunks ({} region{}) • {}",
-            *size,
-            *size,
-            chunks_side,
-            chunks_side,
-            total_regions,
-            if total_regions == 1 { "" } else { "s" },
-            scale_note
-        ))
-        .small()
-        .weak(),
-    );
-    resp.changed() || changed
+    mc_world_size_pow2_slider(ui, size)
 }
+
 
